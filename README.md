@@ -2,9 +2,9 @@
 
 CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口转发、DDNS 目标、来源白名单、SNAT、Stats/quota 和安全回滚。
 
-当前稳定版为 **v0.9.2**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
+当前稳定版为 **v0.9.3**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
 
-[v0.9.2 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.2) · 修复规则启停后的流量错位、动态白名单缓存过滤和 Telegram 发送结果误判。
+[v0.9.3 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.3) · 新增目标 DDNS 和动态白名单的 Telegram 故障与恢复通知，菜单编号和操作方式保持不变。
 
 - release 预编译安装，普通 VPS 不用编译 Rust
 - 只管理本项目的 `self-nat` / `self-filter` 表，不 `flush ruleset`
@@ -14,14 +14,14 @@ CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口
 ## 快速安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.2 --enter-menu
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.3 --enter-menu
 ```
 
 安装后会部署 `/usr/local/bin/nat` 与 `nat.service`，保留或创建 `/etc/nat.toml` 并启动服务。常用命令：
 
 ```bash
 nat --menu                              # 进入管理菜单
-nat --version                           # 例如 nat v0.9.2
+nat --version                           # 例如 nat v0.9.3
 systemctl status nat --no-pager -l
 ```
 
@@ -213,6 +213,15 @@ file_sources = ["/var/lib/nft-auth-whitelist/allow.txt"]
 - `BBR`：CLI 可开关，只改本项目 `/etc/sysctl.d/99-nat-bbr.conf`，不调用 `sysctl --system`。
 - 时间显示：CLI 默认 Asia/Shanghai 24 小时制，状态 / audit 内部存 UTC；不会自动改系统时区。
 
+### Telegram 解析告警
+
+菜单 16 → 4 显示告警状态。启用 Telegram 并配置有效的 `bot_token` 和 `chat_id` 后，会向该聊天发送故障域名和恢复后的 IP。动态白名单还需启用 `dynamic_whitelist.enabled` 和 `notify_on_change`。
+
+- 目标 DDNS 和动态白名单分别计数。每条规则或来源连续 3 轮解析失败时提醒一次，使用上次成功 IP 也算失败。故障持续期间不重复通知。已送达告警后首次解析成功会通知恢复，即使 IP 未变。解析恢复只代表 DNS 成功，实际转发还取决于规则应用和访问策略。
+- 自动和手动刷新共用记录，`--check-only` 不计数、不发消息。相同内容会合并，过长时分轮发送。白名单恢复与地址变化合并为一条通知。
+- 消息未送达时，至少 5 分钟后在下一次对应的 DNS 刷新中重试。若故障通知尚未送达就已恢复，不再补发这对消息。
+- 状态文件名分别在 `last_good.file` 和 `dynamic_whitelist.state_file` 后追加 `.alerts.json`，并使用相邻的 `.lock` 文件协调并发刷新。告警记录独立于回退缓存，关闭目标 `last_good` 后仍可告警。
+
 ## 常用菜单说明
 
 ```text
@@ -244,15 +253,15 @@ file_sources = ["/var/lib/nft-auth-whitelist/allow.txt"]
 不自动进菜单 / 更新到指定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.2
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.2
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.3
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.3
 ```
 
 国内机器无法访问 GitHub 时，可先把 `install.sh` 和安装文件通过可信渠道上传，再选下面一种方式。本项目不内置第三方公共 GitHub proxy，也不关闭 TLS 校验。mirror / local 都是供应链敏感路径，安装前建议 `sha256sum` 校验来源。
 
 ```bash
 # 自建 mirror（按 MIRROR_BASE/VERSION/ASSET 存放 release asset）
-bash install.sh --core-only --use-release --version v0.9.2 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
+bash install.sh --core-only --use-release --version v0.9.3 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
 
 # 离线上传 binary
 bash install.sh --core-only --local-binary /root/nat
@@ -273,7 +282,8 @@ tmp="$(mktemp -d)" && cd "$tmp" && curl -fsSL https://github.com/misaka-cpu/nfta
 
 ## 版本摘要
 
-- **v0.9.2（当前稳定版）** 规则启停后按原规则匹配流量和配额，动态白名单按当前配置读取缓存，统计通知失败后冷却 5 分钟。
+- **v0.9.3（当前稳定版）** 增加 Telegram 解析告警和恢复通知。菜单 16 → 4 可查看状态。菜单按功能拆分，原有操作保持不变。
+- **v0.9.2** 规则启停后按原规则匹配流量和配额，动态白名单按当前配置读取缓存，统计通知失败后冷却 5 分钟。
 - **v0.9.1** 统一菜单返回、重试、列表编号和危险操作确认，保留白名单草稿。
 - **v0.9.0** 支持搜索和复制、批量启停、DDNS 解析状态、文件白名单和预览检查。添加规则可逐项重输，删除前自动备份。
 - **v0.8.10** 增强转发连通性测试和本机 SNAT 出口诊断。

@@ -1,4 +1,19 @@
-use super::*;
+use nat_common::audit::AuditResult;
+use nat_common::{NftCell, TomlConfig, forward_test, quota};
+use serde_json::json;
+use std::io;
+
+use super::connectivity::test_forward_rule;
+use super::rules::{
+    PortConflictAction, RuleEditPatch, audit_port_conflict_override, build_edited_rule,
+    changed_fields, confirm_port_conflict_override_interactive, delete_rule_at, edit_rule_at,
+    editable_sport, format_rule, prompt_rule_edit_patch, render_rule_edit_summary,
+    rule_edit_snapshot, rule_ingress, rule_status, toggle_rule_at, validate_rule_edit_conflicts,
+};
+use super::{
+    MenuOutcome, audit_cli, confirm, is_cancel, load_toml_config, print_config_saved_hint, prompt,
+    prompt_index, save_toml_config, wait_enter_to_return,
+};
 
 fn matching_rule_indices(rules: &[NftCell], keyword: &str) -> Vec<usize> {
     let keyword = keyword.to_lowercase();
@@ -162,6 +177,7 @@ fn copy_rule_at(path: &str, mut config: TomlConfig, index: usize) -> io::Result<
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::rules::PortRangeSpec;
     use super::*;
 
     fn config() -> TomlConfig {

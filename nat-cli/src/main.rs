@@ -3,6 +3,7 @@
 #![deny(clippy::expect_used)]
 mod apply;
 mod config;
+mod dns_alerts;
 mod ip;
 mod menu;
 mod prepare;
@@ -310,12 +311,9 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             ) {
                 Ok(script) => script,
                 Err(e) => {
-                    persist_ddns_refresh(
-                        &last_good_config,
-                        &mut last_good_state,
-                        &resolution_log.drain(),
-                        false,
-                    );
+                    let events = resolution_log.drain();
+                    persist_ddns_refresh(&last_good_config, &mut last_good_state, &events, false);
+                    dns_alerts::targets(&last_good_config.file, &telegram_config, &events, false);
                     error!(
                         "解析域名或生成 nftables 脚本失败，保持上一版已应用规则并等待下一次解析: {e}"
                     );
@@ -343,7 +341,13 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                     &mut last_good_state,
                     &resolution_events,
                     applied,
-                )
+                );
+                dns_alerts::targets(
+                    &last_good_config.file,
+                    &telegram_config,
+                    &resolution_events,
+                    true,
+                );
             };
             prepare::check_and_prepare().inspect_err(|_| finish_refresh(false))?;
             let current_script_hash = nat_common::stable_script_hash(&script);
@@ -580,12 +584,19 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
         &resolution_log,
     )
     .inspect_err(|_| {
+        let events = resolution_log.drain();
         persist_ddns_refresh(
             &runtime_config.last_good,
             &mut last_good_state,
-            &resolution_log.drain(),
+            &events,
             false,
-        )
+        );
+        dns_alerts::targets(
+            &runtime_config.last_good.file,
+            &runtime_config.telegram,
+            &events,
+            false,
+        );
     })?;
     let resolution_events = resolution_log.drain();
     audit_resolution_events(&runtime_config.audit, &resolution_events);
@@ -595,7 +606,13 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
             &mut last_good_state,
             &resolution_events,
             applied,
-        )
+        );
+        dns_alerts::targets(
+            &runtime_config.last_good.file,
+            &runtime_config.telegram,
+            &resolution_events,
+            true,
+        );
     };
     prepare::check_and_prepare().inspect_err(|_| finish_refresh(false))?;
     let mut file = File::create(FILE_NAME_SCRIPT).inspect_err(|_| finish_refresh(false))?;
@@ -823,7 +840,13 @@ fn refresh_dynamic_whitelist(
         now,
     );
     audit_dynamic_whitelist_events(audit_config, &result.events);
-    maybe_notify_dynamic_whitelist_changes(config, telegram_config, &result.events);
+    maybe_notify_dynamic_whitelist_changes_with(
+        config,
+        telegram_config,
+        previous_state,
+        &result.events,
+        telegram::send_telegram_http,
+    );
     if let Err(e) = result.state.save(&config.state_file) {
         warn!(
             "dynamic whitelist state 写入失败 ({}): {e}",
@@ -925,34 +948,21 @@ fn audit_dynamic_whitelist_events(audit_config: &AuditConfig, events: &[DynamicW
     }
 }
 
-fn maybe_notify_dynamic_whitelist_changes(
-    config: &DynamicWhitelistConfig,
-    telegram_config: &TelegramConfig,
-    events: &[DynamicWhitelistEvent],
-) {
-    maybe_notify_dynamic_whitelist_changes_with(
-        config,
-        telegram_config,
-        events,
-        telegram::send_telegram_http,
-    );
-}
-
 fn maybe_notify_dynamic_whitelist_changes_with<F>(
     config: &DynamicWhitelistConfig,
     telegram_config: &TelegramConfig,
+    previous: &DynamicWhitelistState,
     events: &[DynamicWhitelistEvent],
     mut sender: F,
 ) where
     F: FnMut(&str, &[(&str, &str)]) -> Result<(), String>,
 {
-    if !config.notify_on_change
-        || !telegram_config.enabled
-        || telegram_config.bot_token.trim().is_empty()
-        || telegram_config.chat_id.trim().is_empty()
-    {
+    if !config.enabled || !config.notify_on_change || !dns_alerts::configured(telegram_config) {
         return;
     }
+    let recovering = dns_alerts::sources(&config.state_file, events, |text| {
+        traffic_stats::send_telegram_with(telegram_config, text, &mut sender)
+    });
     for event in events {
         let DynamicWhitelistEvent::Change {
             name,
@@ -966,6 +976,18 @@ fn maybe_notify_dynamic_whitelist_changes_with<F>(
         else {
             continue;
         };
+        if recovering.contains(&dns_alerts::source_key(name, domain)) {
+            continue;
+        }
+        // 关闭回退时，短暂失败会清空 current_ips。恢复到原来源无需发变更通知。
+        if let Some(old) = previous.find_domain_state(name, domain)
+            && old.error.is_some()
+            && old.current_ips.is_empty()
+            && dynamic_whitelist::expand_effective_sources(&old.last_good_ips, old.cidr_expand_ipv4)
+                == *new_effective_sources
+        {
+            continue;
+        }
         let message = format!(
             "dynamic whitelist changed\n\
              name: {name}\n\
@@ -2579,8 +2601,87 @@ refresh_interval_seconds = 123
     }
 
     #[test]
-    fn dynamic_whitelist_telegram_notifies_only_on_change_without_token_in_message() {
+    fn dns_alerts_whitelist_failure_and_recovery_with_change_send_once() {
+        let dir = tempdir("dns-alerts");
         let config = DynamicWhitelistConfig {
+            enabled: true,
+            use_last_good_on_dns_failure: false,
+            state_file: dir.join("sources.json").to_string_lossy().into_owned(),
+            domains: vec![nat_common::DynamicWhitelistDomainConfig {
+                name: "home".into(),
+                domain: "home.example.com".into(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let telegram = TelegramConfig {
+            enabled: true,
+            bot_token: "TEST_TOKEN".into(),
+            chat_id: "42".into(),
+            ..Default::default()
+        };
+        let mut state = DynamicWhitelistState::default();
+        let mut sent = Vec::new();
+        for (answer, count) in [
+            (None, 0),
+            (None, 0),
+            (None, 1),
+            (None, 1),
+            (Some("203.0.113.7"), 2),
+            (Some("203.0.113.7"), 2),
+            // 短暂失败后恢复原地址保持静默，真实变更仍应通知。
+            (None, 2),
+            (Some("203.0.113.7"), 2),
+            (None, 2),
+            (Some("203.0.113.8"), 3),
+        ] {
+            let refresh = dynamic_whitelist::refresh_state_with_resolver(
+                &config,
+                &state,
+                |_| {
+                    answer
+                        .map(|ip| vec![ip.parse().unwrap()])
+                        .ok_or_else(|| "SECRET DNS error".into())
+                },
+                chrono::Utc::now(),
+            );
+            maybe_notify_dynamic_whitelist_changes_with(
+                &config,
+                &telegram,
+                &state,
+                &refresh.events,
+                |_, params| {
+                    sent.push(
+                        params
+                            .iter()
+                            .find(|(k, _)| *k == "text")
+                            .unwrap()
+                            .1
+                            .to_owned(),
+                    );
+                    Ok(())
+                },
+            );
+            state = refresh.state;
+            assert_eq!(sent.len(), count);
+        }
+        assert!(sent[0].contains("解析失败") && sent[0].contains("home.example.com"));
+        assert!(sent[1].contains("解析恢复") && sent[1].contains("203.0.113.7"));
+        assert!(
+            sent.iter()
+                .all(|msg| !msg.contains("SECRET") && !msg.contains("TEST_TOKEN"))
+        );
+        assert!(sent[2].contains("203.0.113.8"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dynamic_whitelist_telegram_notifies_on_change_without_token_in_message() {
+        let config = DynamicWhitelistConfig {
+            state_file: temp_file_source_dir("notify-change")
+                .join("sources.json")
+                .to_string_lossy()
+                .into_owned(),
             enabled: true,
             notify_on_change: true,
             ..Default::default()
@@ -2612,16 +2713,22 @@ refresh_interval_seconds = 123
             },
         ];
         let mut sent_messages = Vec::new();
-        maybe_notify_dynamic_whitelist_changes_with(&config, &telegram, &events, |url, params| {
-            assert!(url.contains("LEAKME_DYNAMIC"));
-            let text = params
-                .iter()
-                .find(|(key, _)| *key == "text")
-                .map(|(_, value)| value.to_string())
-                .unwrap();
-            sent_messages.push(text);
-            Ok(())
-        });
+        maybe_notify_dynamic_whitelist_changes_with(
+            &config,
+            &telegram,
+            &DynamicWhitelistState::default(),
+            &events,
+            |url, params| {
+                assert!(url.contains("LEAKME_DYNAMIC"));
+                let text = params
+                    .iter()
+                    .find(|(key, _)| *key == "text")
+                    .map(|(_, value)| value.to_string())
+                    .unwrap();
+                sent_messages.push(text);
+                Ok(())
+            },
+        );
         assert_eq!(sent_messages.len(), 1);
         assert!(sent_messages[0].contains("home.example.com"));
         assert!(!sent_messages[0].contains("LEAKME_DYNAMIC"));

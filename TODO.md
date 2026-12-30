@@ -2,7 +2,7 @@
 
 本文件区分已完成的版本改动、待验证问题和可选维护项。发布内容见 [CHANGELOG.md](CHANGELOG.md)。
 
-> 当前稳定版为 v0.9.2。保持 CLI-first / core-only 路线。
+> 当前稳定版为 v0.9.3。保持 CLI-first / core-only 路线。
 > 真正会动结构的改造请挪到独立 minor 版本规划，并先在本文件提案。
 
 不属于本文件的内容：
@@ -13,6 +13,11 @@
 ---
 
 ## ✅ 已落地的项（按版本归档）
+
+### v0.9.3
+
+- 目标 DDNS 和动态白名单解析故障的 Telegram 告警、恢复通知、去重及发送失败冷却。
+- 菜单入口和共用交互函数保留在 `menu.rs`，各功能实现位于 `menu/`。共用测试放在 `menu/tests.rs`，各功能测试随对应模块维护。
 
 ### v0.9.2
 
@@ -168,7 +173,6 @@
 
 - `allowed_resolved_cidrs`：限制 DDNS 解析结果必须落在用户指定来源 CIDR 内，降低 DDNS 账号被盗后的影响面；和 `cidr_expand_ipv4` 是不同维度的安全增强，可叠加使用。
 - per-domain 独立 `cidr_expand_ipv4`：第一版统一应用到全部 domains；后续可考虑按 domain 单独配置，例如手机出口 `/24`、机房专线 `/32`。需要先确认有真实场景再做，避免过度抽象。
-- DNS 失败通知节流：第一版只通知 IP 变化，避免 DNS 抖动刷屏；后续可加入失败通知但必须节流。
 
 不规划：多用户架构、WebUI、复杂 DNS 供应商接口、自动更新 DDNS 供应商。
 
@@ -216,23 +220,7 @@ priority = 20
    - last-good 不得绕过 egress_control
 4. 当前版本不实现 failover；不改配置 parser，不改 nft 规则生成，不改 safe apply。
 
-### 1. 继续拆分 `menu.rs` 剩余大块逻辑
-
-`menu.rs` 已拆出更新、审计查看与备份模块，仍包含规则操作、统计与配额、来源和出口控制、高级网络、通知、连通性测试及内嵌测试。
-
-拆分前先确认与 `prompt`、`save_toml_config`、`confirm` 等共用函数的依赖，避免扩大可见范围。
-
-**计划**（按依赖顺序）：
-
-- `menu/stats.rs`：Stats / quota 子菜单（`stats_menu` / `switch_traffic_mode` / `set_rule_quota_interactive` / `show_quota_status` / `reset_stats` 等）
-- `menu/security.rs`：access_control / GeoIP / egress_control 子菜单
-- `menu/network.rs`：高级网络设置 + 时间 / NTP 子菜单
-- `menu/telegram.rs`：CLI 侧 Telegram 配置 / 测试通知（与 nat-cli/src/telegram.rs 区分：前者是 CLI 配置入口，后者是 nat.service 发送客户端）
-- `menu/rules.rs`：规则增删改、连通性测试
-
-拆分时**不改任何行为**，纯位置迁移，菜单编号 / 文案 / 交互保持不变。
-
-### 2. audit log 轮转边界继续增强
+### 1. audit log 轮转边界继续增强
 
 **现状**：v0.6.0 已经实现按大小轮转（`max_size_mb` 阈值 + `max_backups` 滚动）；轮转失败仅 WARN。
 
@@ -242,13 +230,13 @@ priority = 20
 - 轮转事件本身写一条 `audit.rotate.success` audit
 - 轮转失败的 WARN 内容更具体（点出 stage：metadata / rename / truncate）
 
-### 3. 统一更多测试结构
+### 2. 统一更多测试结构
 
-**现状**：`safe_apply_tests`、菜单 `tests` 模块、quota 集成测试散在 `main.rs` / `menu.rs`；hash / atomic / audit 在 `nat-common` 各自模块内自带测试。
+**现状**：`safe_apply_tests` 和 quota 集成测试仍位于 `main.rs`。菜单测试已按功能拆分，hash / atomic / audit 在 `nat-common` 各自模块内自带测试。
 
 **可选**：把目前嵌在 `main.rs` 大测试模块里的 quota 集成测试搬到 `tests/` 顶层 integration tests，减小 `main.rs` 编译压力。
 
-### 4. install / update 文档继续打磨
+### 3. install / update 文档继续打磨
 
 README 已说明本地二进制、离线压缩包和镜像安装方式。发布时核对安装示例中的版本与实际可下载的标签。
 
