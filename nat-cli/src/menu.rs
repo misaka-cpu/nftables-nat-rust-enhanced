@@ -1,5 +1,7 @@
 mod audit_view;
 mod backup;
+mod batch;
+mod rule_search;
 mod update;
 
 use chrono::Local;
@@ -56,8 +58,9 @@ pub fn run_menu(config_path: Option<&str>) -> Result<(), Box<dyn std::error::Err
             "4" => edit_rule_interactive(config_path).map_err(Into::into),
             "5" => delete_rule_interactive(config_path).map_err(Into::into),
             "6" => {
-                should_wait = false;
-                toggle_rule_interactive(config_path).map_err(Into::into)
+                let result = toggle_rule_interactive(config_path);
+                should_wait = result.is_err();
+                result.map_err(Into::into)
             }
             "7" => show_nft_rules().map_err(Into::into),
             "8" => {
@@ -123,6 +126,16 @@ pub fn run_menu(config_path: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 should_wait = false;
                 view_audit_log_interactive(config_path).map_err(Into::into)
             }
+            "22" => {
+                let result = rule_search::search_rules_interactive(config_path);
+                should_wait = result.is_err();
+                result.map_err(Into::into)
+            }
+            "23" => {
+                let result = batch::interactive(config_path);
+                should_wait = result.is_err();
+                result.map_err(Into::into)
+            }
             _ => {
                 println!("未知选项: {}", choice.trim());
                 Ok(())
@@ -179,7 +192,7 @@ fn print_menu() {
 6) 启用 / 禁用规则
 7) 查看当前 nft 规则
 8) 查看 Stats 流量统计
-9) 手动刷新 DDNS / 域名目标
+9) 手动刷新 DDNS / 查看域名状态
 10) 备份当前配置
 11) 从备份恢复配置
 12) 白名单 / 黑名单管理
@@ -192,6 +205,8 @@ fn print_menu() {
 19) 卸载 / 清理本项目
 20) 高级网络设置 (SNAT / MSS clamp)
 21) 查看审计日志
+22) 搜索 / 复制转发规则
+23) 批量启用 / 禁用转发规则
 0) 退出
 ===================================="#,
         title = main_menu_title(),
@@ -564,15 +579,23 @@ pub(crate) fn last_good_summary(config: &TomlConfig, state: &LastGoodState) -> S
     )
 }
 
+fn prompt_rule_field<T>(label: &str, parse: impl Fn(&str) -> io::Result<T>) -> io::Result<T> {
+    loop {
+        let value = prompt(label)?;
+        match parse(&value) {
+            Ok(parsed) => return Ok(parsed),
+            Err(e) => println!("输入无效：{e}。请重新输入。"),
+        }
+    }
+}
+
 fn add_single_interactive(path: &str) -> Result<(), io::Error> {
-    let sport = parse_port(&prompt("监听端口 sport: ")?)?;
-    let domain = parse_domain(&prompt("目标地址 domain: ")?)?;
-    let dport = parse_port(&prompt("目标端口 dport: ")?)?;
-    let protocol = parse_protocol(&prompt("协议 tcp/udp/all [tcp]: ")?)?;
-    let ip_version = parse_ip_version(&prompt("IP 版本 ipv4/ipv6/all [ipv4]: ")?)?;
-    print_snat_ip_hint();
-    let snat_ip = parse_optional_snat_ip(&prompt("SNAT 出口 IP snat_ip [留空默认]: ")?)?;
-    let comment = parse_optional_comment(&prompt("comment，可为空: ")?);
+    let sport = prompt_rule_field("监听端口 sport: ", parse_port)?;
+    let domain = prompt_rule_field("目标地址 domain: ", validate_target_address)?;
+    let dport = prompt_rule_field("目标端口 dport: ", parse_port)?;
+    let protocol = prompt_rule_field("协议 tcp/udp/all [tcp]: ", parse_protocol)?;
+    let ip_version = prompt_rule_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?;
+    let extras = prompt_new_rule_extras(ip_version, prompt)?;
 
     let conflict_override = match confirm_port_conflict_override_interactive(sport, sport)? {
         PortConflictAction::Proceed {
@@ -598,7 +621,7 @@ fn add_single_interactive(path: &str) -> Result<(), io::Error> {
         domain,
         protocol,
         ip_version,
-        RuleExtras { snat_ip, comment },
+        extras,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     save_toml_config(path, &config, "rule.add.single")?;
@@ -621,14 +644,30 @@ fn add_single_interactive(path: &str) -> Result<(), io::Error> {
 }
 
 fn add_range_interactive(path: &str) -> Result<(), io::Error> {
-    let port_start = parse_port(&prompt("监听起始端口 port_start: ")?)?;
-    let port_end = parse_port(&prompt("监听结束端口 port_end: ")?)?;
-    let domain = parse_domain(&prompt("目标地址 domain: ")?)?;
-    let protocol = parse_protocol(&prompt("协议 tcp/udp/all [tcp]: ")?)?;
-    let ip_version = parse_ip_version(&prompt("IP 版本 ipv4/ipv6/all [ipv4]: ")?)?;
-    print_snat_ip_hint();
-    let snat_ip = parse_optional_snat_ip(&prompt("SNAT 出口 IP snat_ip [留空默认]: ")?)?;
-    let comment = parse_optional_comment(&prompt("comment，可为空: ")?);
+    let port_start = prompt_rule_field("监听起始端口 port_start: ", |value| {
+        let start = parse_port(value)?;
+        if start == u16::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "起始端口必须小于 65535",
+            ));
+        }
+        Ok(start)
+    })?;
+    let port_end = prompt_rule_field("监听结束端口 port_end: ", |value| {
+        let end = parse_port(value)?;
+        if end <= port_start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("结束端口必须大于 {port_start}"),
+            ));
+        }
+        Ok(end)
+    })?;
+    let domain = prompt_rule_field("目标地址 domain: ", validate_target_address)?;
+    let protocol = prompt_rule_field("协议 tcp/udp/all [tcp]: ", parse_protocol)?;
+    let ip_version = prompt_rule_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?;
+    let extras = prompt_new_rule_extras(ip_version, prompt)?;
 
     let conflict_override = match confirm_port_conflict_override_interactive(port_start, port_end)?
     {
@@ -655,7 +694,7 @@ fn add_range_interactive(path: &str) -> Result<(), io::Error> {
         domain,
         protocol,
         ip_version,
-        RuleExtras { snat_ip, comment },
+        extras,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     save_toml_config(path, &config, "rule.add.range")?;
@@ -1028,7 +1067,7 @@ pub(crate) enum RuleEditConfirmation {
 }
 
 fn edit_rule_interactive(path: &str) -> Result<(), io::Error> {
-    let mut config = load_toml_config(path)?;
+    let config = load_toml_config(path)?;
     if config.rules.is_empty() {
         println!("当前没有可编辑规则。");
         return Ok(());
@@ -1054,7 +1093,10 @@ fn edit_rule_interactive(path: &str) -> Result<(), io::Error> {
         println!("已取消编辑。");
         return Ok(());
     }
-    let rule_index = index - 1;
+    edit_rule_at(path, config, index - 1)
+}
+
+fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result<(), io::Error> {
     let Some(original) = config.rules.get(rule_index).cloned() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2096,7 +2138,7 @@ fn prune_last_good_cache_after_rule_edit(path: &str, config: &TomlConfig) {
 }
 
 fn delete_rule_interactive(path: &str) -> Result<(), io::Error> {
-    let mut config = load_toml_config(path)?;
+    let config = load_toml_config(path)?;
     if config.rules.is_empty() {
         println!("当前没有可删除规则");
         return Ok(());
@@ -2105,6 +2147,10 @@ fn delete_rule_interactive(path: &str) -> Result<(), io::Error> {
         println!("{index}) {}", format_rule(rule));
     }
     let index = parse_index(&prompt("请输入要删除的规则 index: ")?)?;
+    delete_rule_at(path, config, index)
+}
+
+fn delete_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<(), io::Error> {
     if index >= config.rules.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2199,6 +2245,8 @@ pub(crate) fn reason_affects_nft(reason: &str) -> bool {
             | "rule.edit"
             | "rule.delete"
             | "rule.toggle"
+            | "rule.copy"
+            | "rule.batch.toggle"
             | "global.enabled.update"
             | "access_control.update"
             | "access_control.ssh_source.add"
@@ -2239,16 +2287,14 @@ fn print_non_nft_save_hint(path: &str, reason: &str) {
 /// 影响 nft 规则的保存提示文本（按行返回，便于单元测试断言）。
 pub(crate) fn format_nft_affecting_save_hint_lines(path: &str, reason: &str) -> Vec<String> {
     let mut lines = Vec::new();
+    lines.push(format!(
+        "已安全保存配置到 {path}（备份 → 临时文件 + fsync → rename）。"
+    ));
+    lines.push(format!(
+        "备份目录：{CONFIG_BACKUP_DIR}/（按 reason 命名，权限 0600）。"
+    ));
     if reason == "rule.delete" {
-        lines.push(format!("已安全保存配置到 {path}。"));
-        lines.push("本次操作为删除规则，已按策略跳过自动备份。".to_string());
-    } else {
-        lines.push(format!(
-            "已安全保存配置到 {path}（备份 → 临时文件 + fsync → rename）。"
-        ));
-        lines.push(format!(
-            "备份目录：{CONFIG_BACKUP_DIR}/（按 reason 命名，权限 0600）。"
-        ));
+        lines.push("如需撤销删除，可从主菜单 11 恢复整份配置。".to_string());
     }
     lines.push("nat.service 通常会自动检测配置变化，并通过安全流程应用规则。".to_string());
     lines.push("安全流程包括：nft -c 检查、备份当前规则、应用失败自动回滚。".to_string());
@@ -2306,6 +2352,9 @@ fn refresh_ddns_interactive(
 ) -> Result<(), io::Error> {
     let config = load_toml_config(path)?;
     show_ddns_status(&config.ddns, *last_manual_refresh);
+    for line in target_ddns_status(&config) {
+        println!("{line}");
+    }
     let confirm = prompt("手动刷新会重新解析域名并通过安全应用流程执行 nft。确认继续? [y/N]: ")?;
     if !matches!(confirm.as_str(), "y" | "Y") {
         println!("已取消手动刷新");
@@ -2332,7 +2381,10 @@ fn refresh_ddns_interactive(
     }
     let now = Local::now();
     *last_manual_refresh = Some(now);
-    println!("手动刷新完成，上次解析时间: {}", format_time(Some(now)));
+    println!("手动刷新完成，时间: {}", format_time(Some(now)));
+    for line in target_ddns_status(&config) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -2344,12 +2396,62 @@ fn show_ddns_status(config: &DdnsConfig, last_manual_refresh: Option<chrono::Dat
     if config.refresh_interval_seconds < 60 {
         println!("提示：当前间隔低于 60 秒，仅建议测试使用。");
     }
-    println!("上次解析时间: {}", format_time(last_manual_refresh));
+    println!("本次会话上次手动刷新: {}", format_time(last_manual_refresh));
+}
+
+fn target_ddns_status(config: &TomlConfig) -> Vec<String> {
+    let targets = last_good::identities_from_rules(&config.rules);
+    if targets.is_empty() {
+        return vec!["当前没有已启用的目标域名规则".to_string()];
+    }
+    if !config.last_good.enabled {
+        return vec!["last_good 已关闭，未记录目标域名解析状态".to_string()];
+    }
+    let mut state = match LastGoodState::try_load(&config.last_good.file) {
+        Ok(state) => state,
+        Err(e) => return vec![format!("无法读取目标域名解析状态: {e}")],
+    };
+    // 在内存中按现有规则匹配旧版无 rule_key 的缓存，不写回文件。
+    state.prune_stale_rules(&targets);
+    let mut lines = vec!["目标域名上次刷新结果（仅显示解析状态，不代表已应用）".to_string()];
+    for target in targets {
+        let cached = state.lookup_by_key(&target.rule_key);
+        let last_success = cached.map(|rule| rule.last_resolved_at);
+        let (ip, success, failures) = match state.ddns.get(&target.rule_key) {
+            Some(status) => {
+                let ip = match &status.current_ip {
+                    Some(ip) if status.consecutive_failures > 0 => format!("{ip}（缓存回退）"),
+                    Some(ip) => ip.clone(),
+                    None => "无可用 IP".to_string(),
+                };
+                (
+                    ip,
+                    status.last_success_at.or(last_success),
+                    status.consecutive_failures.to_string(),
+                )
+            }
+            None => (
+                cached
+                    .map(|rule| format!("{}（仅旧缓存）", rule.last_good_ip))
+                    .unwrap_or_else(|| "未记录".to_string()),
+                last_success,
+                "未记录".to_string(),
+            ),
+        };
+        let time = success
+            .map(|ts| format_cli_time_with(ts, &config.ui))
+            .unwrap_or_else(|| "未记录".to_string());
+        lines.push(format!(
+            "  {} {}  当前 IP: {ip}  上次解析成功: {time}  连续失败: {failures}",
+            target.rule_id, target.domain
+        ));
+    }
+    lines
 }
 
 fn format_time(time: Option<chrono::DateTime<Local>>) -> String {
     time.map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| "当前菜单会话尚未手动刷新；nat 服务内部解析时间未持久化".to_string())
+        .unwrap_or_else(|| "尚未手动刷新".to_string())
 }
 
 fn show_nft_rules() -> Result<(), io::Error> {
@@ -2836,13 +2938,23 @@ fn access_control_menu(path: &str) -> Result<(), io::Error> {
                     "白名单只影响本项目转发端口，不影响 SSH；请确认需要访问转发端口的来源 IP 已加入白名单。"
                 );
                 let state = DynamicWhitelistState::load(&config.dynamic_whitelist.state_file);
-                if whitelist_empty_lock_warning_needed(&config, &state) {
+                let file_sources =
+                    match dynamic_whitelist::file_sources_for_config(&config.dynamic_whitelist) {
+                        Ok(entries) => entries,
+                        Err(e) => {
+                            println!("文件白名单读取失败，已取消切换：{e}");
+                            wait_enter_to_return()?;
+                            continue;
+                        }
+                    };
+                if whitelist_empty_lock_warning_needed(&config, &state, &file_sources) {
                     print_whitelist_empty_lock_warning(&config, &state);
                     let continue_on_empty = confirm("是否仍继续？[y/N]: ")?;
                     match apply_whitelist_mode_with_empty_guard(
                         path,
                         &mut config,
                         &state,
+                        &file_sources,
                         continue_on_empty,
                     ) {
                         WhitelistModeApplyResult::Applied => {
@@ -2939,6 +3051,13 @@ pub(crate) fn format_access_control_brief_lines(config: &TomlConfig) -> Vec<Stri
     format_access_control_brief_lines_with_state(config, &state)
 }
 
+fn effective_source_count(sources: &io::Result<Vec<String>>) -> String {
+    match sources {
+        Ok(entries) => entries.len().to_string(),
+        Err(e) => format!("未知（文件白名单读取失败：{e}）"),
+    }
+}
+
 pub(crate) fn format_access_control_brief_lines_with_state(
     config: &TomlConfig,
     state: &DynamicWhitelistState,
@@ -2949,6 +3068,8 @@ pub(crate) fn format_access_control_brief_lines_with_state(
         "disabled"
     };
     let current_ips = dynamic_whitelist::current_ips_for_config(&config.dynamic_whitelist, state);
+    let effective_sources =
+        super::dynamic_whitelist_effective_sources(&config.dynamic_whitelist, state);
     let stale_count = dynamic_whitelist::stale_count_for_config(&config.dynamic_whitelist, state);
     let geoip_label = if config.geoip.enabled && config.geoip.forward.enabled {
         "enabled"
@@ -2969,6 +3090,11 @@ pub(crate) fn format_access_control_brief_lines_with_state(
             "  dynamic_whitelist: {dynamic_label}, domains={}, current_ips={}, stale={stale_count}",
             config.dynamic_whitelist.domains.len(),
             current_ips.len()
+        ),
+        format!(
+            "  file_sources: {}, effective sources: {}",
+            config.dynamic_whitelist.file_sources.len(),
+            effective_source_count(&effective_sources)
         ),
         format!(
             "  cidr_expand_ipv4: {}",
@@ -2997,10 +3123,10 @@ pub(crate) fn format_access_control_brief_lines_with_state(
     }
     if config.access_control.mode == AccessControlMode::Whitelist
         && config.access_control.entries.is_empty()
-        && current_ips.is_empty()
+        && effective_sources.is_ok_and(|entries| entries.is_empty())
     {
         lines.push(
-            "  warning: whitelist 模式下静态 entries=0 且 dynamic current_ips=0，可能拒绝所有来源。"
+            "  warning: whitelist 模式下静态 entries=0 且动态来源（含文件）为空，可能拒绝所有来源。"
                 .to_string(),
         );
     }
@@ -3022,7 +3148,7 @@ fn query_source_ip_match_interactive(config: &TomlConfig) -> Result<(), io::Erro
             }
         }
         Err(e) => {
-            println!("输入错误: {e}");
+            println!("查询失败: {e}");
         }
     }
     Ok(())
@@ -3043,7 +3169,8 @@ pub(crate) fn format_source_ip_match_lines(
     } else {
         None
     };
-    let dynamic_hits = dynamic_source_matches(config, state, ip);
+    let dynamic_hits = dynamic_source_matches(config, state, ip)
+        .map_err(|e| format!("文件白名单读取失败，无法判断：{e}"))?;
     let geoip_result = evaluate_geoip_source_match(config, ip);
     let final_assessment = assess_final_source_decision(
         config,
@@ -3090,7 +3217,11 @@ pub(crate) fn format_source_ip_match_lines(
             } else {
                 dynamic_hits
                     .iter()
-                    .map(|hit| hit.domain.clone())
+                    .map(|hit| {
+                        hit.domain
+                            .clone()
+                            .unwrap_or_else(|| format!("文件白名单 {}", hit.entry))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -3106,7 +3237,7 @@ pub(crate) fn format_source_ip_match_lines(
     ];
     let expanded_hits = dynamic_hits
         .iter()
-        .filter(|hit| hit.entry.contains('/'))
+        .filter(|hit| hit.domain.is_some() && hit.entry.contains('/'))
         .map(|hit| hit.entry.clone())
         .collect::<std::collections::BTreeSet<_>>();
     if !expanded_hits.is_empty() {
@@ -3141,7 +3272,7 @@ pub(crate) fn format_source_ip_match_lines(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DynamicSourceMatch {
-    domain: String,
+    domain: Option<String>,
     entry: String,
 }
 
@@ -3187,9 +3318,9 @@ fn dynamic_source_matches(
     config: &TomlConfig,
     state: &DynamicWhitelistState,
     ip: IpAddr,
-) -> Vec<DynamicSourceMatch> {
+) -> io::Result<Vec<DynamicSourceMatch>> {
     if !config.dynamic_whitelist.enabled {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut hits = Vec::new();
     for domain_config in config
@@ -3209,14 +3340,21 @@ fn dynamic_source_matches(
         ) {
             if source_entry_matches_ip(ip, &entry) {
                 hits.push(DynamicSourceMatch {
-                    domain: domain_config.domain.clone(),
+                    domain: Some(domain_config.domain.clone()),
                     entry,
                 });
                 break;
             }
         }
     }
-    hits
+    let files = dynamic_whitelist::file_sources_for_config(&config.dynamic_whitelist)?;
+    if let Some(entry) = find_matching_source_entry(ip, &files) {
+        hits.push(DynamicSourceMatch {
+            domain: None,
+            entry,
+        });
+    }
+    Ok(hits)
 }
 
 fn dynamic_match_label(
@@ -3227,7 +3365,10 @@ fn dynamic_match_label(
     if !config.dynamic_whitelist.enabled {
         return "未启用";
     }
-    if matches!(ip, IpAddr::V6(_)) && !config.dynamic_whitelist.resolve_ipv6 {
+    if matches!(ip, IpAddr::V6(_))
+        && !config.dynamic_whitelist.resolve_ipv6
+        && config.dynamic_whitelist.file_sources.is_empty()
+    {
         return "不适用 / 未启用 IPv6 dynamic whitelist";
     }
     if dynamic_hits.is_empty() {
@@ -3384,20 +3525,14 @@ fn dynamic_whitelist_usable_sources_for_lock_check(
     values.into_iter().collect()
 }
 
-fn whitelist_empty_lock_warning_needed(config: &TomlConfig, state: &DynamicWhitelistState) -> bool {
-    if !config.access_control.entries.is_empty() {
-        return false;
-    }
-    let enabled_domains = config
-        .dynamic_whitelist
-        .domains
-        .iter()
-        .filter(|domain| domain.enabled)
-        .count();
-    if !config.dynamic_whitelist.enabled || enabled_domains == 0 {
-        return true;
-    }
-    dynamic_whitelist_usable_sources_for_lock_check(config, state).is_empty()
+fn whitelist_empty_lock_warning_needed(
+    config: &TomlConfig,
+    state: &DynamicWhitelistState,
+    file_sources: &[String],
+) -> bool {
+    config.access_control.entries.is_empty()
+        && file_sources.is_empty()
+        && dynamic_whitelist_usable_sources_for_lock_check(config, state).is_empty()
 }
 
 fn print_whitelist_empty_lock_warning(config: &TomlConfig, state: &DynamicWhitelistState) {
@@ -3411,7 +3546,7 @@ fn print_whitelist_empty_lock_warning(config: &TomlConfig, state: &DynamicWhitel
     println!();
     println!("警告：你正在启用 whitelist 模式，但当前没有可用来源白名单。");
     println!("这可能导致所有来源都无法访问转发入口。");
-    println!("建议先添加至少一个静态 IP/CIDR，或配置 dynamic_whitelist 并确认解析成功。");
+    println!("建议先添加静态 IP/CIDR，或确认 dynamic_whitelist 的域名解析或文件来源有效。");
     println!(
         "当前检查：静态 entries={}，dynamic_whitelist.enabled={}，enabled domains={}，可用动态来源={}",
         config.access_control.entries.len(),
@@ -3427,9 +3562,10 @@ fn apply_whitelist_mode_with_empty_guard(
     path: &str,
     config: &mut TomlConfig,
     state: &DynamicWhitelistState,
+    file_sources: &[String],
     continue_on_empty_warning: bool,
 ) -> WhitelistModeApplyResult {
-    let empty_warning = whitelist_empty_lock_warning_needed(config, state);
+    let empty_warning = whitelist_empty_lock_warning_needed(config, state, file_sources);
     if empty_warning && !continue_on_empty_warning {
         return WhitelistModeApplyResult::CancelledByEmptyWarning;
     }
@@ -3786,7 +3922,7 @@ pub(crate) fn format_dynamic_whitelist_brief_lines(
 ) -> Vec<String> {
     let dynamic_config = &config.dynamic_whitelist;
     let current_ips = dynamic_whitelist::current_ips_for_config(dynamic_config, state);
-    let effective_sources = dynamic_whitelist::effective_sources_for_config(dynamic_config, state);
+    let effective_sources = super::dynamic_whitelist_effective_sources(dynamic_config, state);
     let stale_count = dynamic_whitelist::stale_count_for_config(dynamic_config, state);
     let ipv4_label = if dynamic_config.resolve_ipv4 {
         "enabled"
@@ -3803,8 +3939,12 @@ pub(crate) fn format_dynamic_whitelist_brief_lines(
         format!("  enabled: {}", dynamic_config.enabled),
         "  生效条件: access_control.mode = whitelist".to_string(),
         format!("  domains: {}", dynamic_config.domains.len()),
+        format!("  file_sources: {}", dynamic_config.file_sources.len()),
         format!("  raw IPs: {}", current_ips.len()),
-        format!("  effective sources: {}", effective_sources.len()),
+        format!(
+            "  effective sources: {}",
+            effective_source_count(&effective_sources)
+        ),
         format!("  stale: {stale_count}"),
         format!(
             "  refresh interval: {}s",
@@ -3820,7 +3960,7 @@ pub(crate) fn format_dynamic_whitelist_brief_lines(
         String::new(),
         "说明：".to_string(),
         "  这是\"来源 IP 动态白名单\"，不是目标 IP 限制。".to_string(),
-        "  只有 access_control.mode = whitelist 时，解析出的 IP 才会参与来源放行。".to_string(),
+        "  只有 access_control.mode = whitelist 时，域名和文件来源才会参与放行。".to_string(),
         String::new(),
     ];
     if dynamic_config.enabled && config.access_control.mode != AccessControlMode::Whitelist {
@@ -3829,12 +3969,15 @@ pub(crate) fn format_dynamic_whitelist_brief_lines(
             config.access_control.mode
         ));
     }
-    if dynamic_config.enabled && dynamic_config.domains.is_empty() {
+    if dynamic_config.enabled
+        && dynamic_config.domains.is_empty()
+        && dynamic_config.file_sources.is_empty()
+    {
         lines.push("提示：动态白名单已启用，但还没有配置 DDNS 域名。".to_string());
     }
     if dynamic_config.enabled
         && config.access_control.mode == AccessControlMode::Whitelist
-        && current_ips.is_empty()
+        && effective_sources.is_ok_and(|entries| entries.is_empty())
     {
         lines.push(
             "警告：当前没有可用动态白名单 IP。若静态白名单也为空，可能导致所有来源被拒绝。"
@@ -3850,7 +3993,7 @@ pub(crate) fn format_dynamic_whitelist_status_lines(
 ) -> Vec<String> {
     let dynamic_config = &config.dynamic_whitelist;
     let current_ips = dynamic_whitelist::current_ips_for_config(dynamic_config, state);
-    let effective_sources = dynamic_whitelist::effective_sources_for_config(dynamic_config, state);
+    let effective_sources = super::dynamic_whitelist_effective_sources(dynamic_config, state);
     let stale_count = dynamic_whitelist::stale_count_for_config(dynamic_config, state);
     let latest_success = dynamic_whitelist::latest_success_at_for_config(dynamic_config, state)
         .map(|time| format_cli_time_from_rfc3339_with(&time, &config.ui))
@@ -3878,10 +4021,14 @@ pub(crate) fn format_dynamic_whitelist_status_lines(
     ));
     lines.push(format!("state file path: {}", dynamic_config.state_file));
     lines.push(format!("domains 数量: {}", dynamic_config.domains.len()));
+    lines.push(format!(
+        "file_sources 数量: {}",
+        dynamic_config.file_sources.len()
+    ));
     lines.push(format!("当前 raw IP 数量: {}", current_ips.len()));
     lines.push(format!(
         "当前 effective sources 数量: {}",
-        effective_sources.len()
+        effective_source_count(&effective_sources)
     ));
     lines.push(format!("stale 数量: {stale_count}"));
     lines.push(format!("最近成功解析时间: {latest_success}"));
@@ -3898,7 +4045,7 @@ pub(crate) fn format_dynamic_whitelist_status_lines(
     if dynamic_config.enabled
         && config.access_control.mode == AccessControlMode::Whitelist
         && config.access_control.entries.is_empty()
-        && effective_sources.is_empty()
+        && effective_sources.is_ok_and(|entries| entries.is_empty())
     {
         lines.push(
             "WARN：当前动态白名单没有可用 IP，且静态白名单为空；来源白名单为空时所有来源可能被拒绝。"
@@ -4243,6 +4390,24 @@ pub(crate) fn format_dynamic_whitelist_detail_lines(
         "cidr_expand_ipv4: {}",
         format_cidr_expand_label(config.dynamic_whitelist.cidr_expand_ipv4)
     ));
+    if !config.dynamic_whitelist.file_sources.is_empty() {
+        lines.push(format!(
+            "文件路径: {}",
+            config.dynamic_whitelist.file_sources.join(", ")
+        ));
+        if config.dynamic_whitelist.enabled {
+            match dynamic_whitelist::file_sources_for_config(&config.dynamic_whitelist) {
+                Ok(entries) => lines.push(format!(
+                    "文件来源（去重后 {} 条）: {}",
+                    entries.len(),
+                    format_cli_ip_list(&entries)
+                )),
+                Err(e) => lines.push(format!("文件白名单读取失败：{e}")),
+            }
+        } else {
+            lines.push("动态白名单未启用，未读取文件来源。".to_string());
+        }
+    }
     if config.dynamic_whitelist.domains.is_empty() {
         lines.push("  (domains empty)".to_string());
         return lines;
@@ -4550,9 +4715,10 @@ pub(crate) fn format_combined_policy_status(config: &TomlConfig) -> Vec<String> 
         "access_control（自定义来源 IP 限制）：模式={ac_mode} entries={ac_count}"
     ));
     lines.push(format!(
-        "dynamic_whitelist（动态 DDNS 来源白名单）：{} domains={}",
+        "dynamic_whitelist（动态 DDNS 来源白名单）：{} domains={} file_sources={}",
         enabled_label(dynamic_enabled),
-        dynamic_domains
+        dynamic_domains,
+        config.dynamic_whitelist.file_sources.len()
     ));
     lines.push(format!(
         "GeoIP 来源限制（国家/地区 IP）：转发端口={} SSH={}",
@@ -6465,13 +6631,20 @@ fn test_forward_interactive(path: &str) -> Result<(), io::Error> {
         return Ok(());
     };
 
+    test_forward_rule(&config, rule)
+}
+
+fn test_forward_rule(
+    config: &TomlConfig,
+    rule: &forward_test::TestableRule,
+) -> Result<(), io::Error> {
     let rule_enabled = config
         .rules
         .get(rule.index)
         .map(NftCell::enabled)
         .unwrap_or(false);
     let last_good_state = LastGoodState::load(&config.last_good.file);
-    let resolution = build_rule_resolution_display(&config, rule, &last_good_state);
+    let resolution = build_rule_resolution_display(config, rule, &last_good_state);
     let global_enabled = config.global.enabled;
     let rule_snat_ip = config
         .rules
@@ -6484,11 +6657,11 @@ fn test_forward_interactive(path: &str) -> Result<(), io::Error> {
             LastApplyDisplay::not_checked(),
             NftConnectivityStatus::SkippedGlobalDisabled,
             None,
-            build_snat_egress_report(&config, rule, rule_snat_ip.as_deref(), None, false),
+            build_snat_egress_report(config, rule, rule_snat_ip.as_deref(), None, false),
         )
     } else if rule_enabled {
         let nat_service = read_nat_service_status();
-        let last_apply = read_last_apply_display(&config);
+        let last_apply = read_last_apply_display(config);
         let nft = read_nft_connectivity_status(
             rule,
             nat_service.is_active(),
@@ -6497,7 +6670,7 @@ fn test_forward_interactive(path: &str) -> Result<(), io::Error> {
         let target_tcp = forward_test::tcp_connect_target(rule, std::time::Duration::from_secs(3));
         let nft_json = read_nft_json_ruleset().ok();
         let snat = build_snat_egress_report(
-            &config,
+            config,
             rule,
             rule_snat_ip.as_deref(),
             nft_json.as_deref(),
@@ -6510,7 +6683,7 @@ fn test_forward_interactive(path: &str) -> Result<(), io::Error> {
             LastApplyDisplay::not_checked(),
             NftConnectivityStatus::SkippedDisabled,
             None,
-            build_snat_egress_report(&config, rule, rule_snat_ip.as_deref(), None, false),
+            build_snat_egress_report(config, rule, rule_snat_ip.as_deref(), None, false),
         )
     };
     let report = ConnectivityReport {
@@ -7483,7 +7656,7 @@ pub(crate) fn delete_rule(config: &mut TomlConfig, index: usize) -> Result<NftCe
 }
 
 fn toggle_rule_interactive(path: &str) -> Result<(), io::Error> {
-    let mut config = load_toml_config(path)?;
+    let config = load_toml_config(path)?;
     if config.rules.is_empty() {
         println!("当前没有转发规则。");
         wait_enter_to_return()?;
@@ -7505,7 +7678,10 @@ fn toggle_rule_interactive(path: &str) -> Result<(), io::Error> {
     if index == 0 {
         return Ok(());
     }
-    let rule_index = index - 1;
+    toggle_rule_at(path, config, index - 1)
+}
+
+fn toggle_rule_at(path: &str, config: TomlConfig, rule_index: usize) -> Result<(), io::Error> {
     let Some(rule) = config.rules.get(rule_index) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -7521,76 +7697,16 @@ fn toggle_rule_interactive(path: &str) -> Result<(), io::Error> {
     println!("2) 禁用此规则");
     println!("0) 返回");
     let action = prompt("请选择操作: ")?;
-    match action.trim() {
-        "1" => {
-            // 启用前：若该规则启用了 quota 且当前周期已用流量仍超过配额，警告用户
-            // 下一轮 quota 检查会再次自动禁用，并清除该规则的 notified 标记以便重新通知
-            if config.rules[rule_index].quota_enabled()
-                && config.rules[rule_index].quota_bytes() > 0
-            {
-                let rule_id = format!("r{rule_index}");
-                let stats_state = traffic_stats::load_state(&config.stats.data_file);
-                let used = match config.rules[rule_index].quota_period() {
-                    QuotaPeriod::Daily => stats_state
-                        .per_rule_daily_bytes
-                        .get(&rule_id)
-                        .copied()
-                        .unwrap_or(0),
-                    QuotaPeriod::Monthly => stats_state
-                        .per_rule_monthly_bytes
-                        .get(&rule_id)
-                        .copied()
-                        .unwrap_or(0),
-                    QuotaPeriod::Total => stats_state
-                        .per_rule_total_bytes
-                        .get(&rule_id)
-                        .copied()
-                        .unwrap_or(0),
-                };
-                let limit = config.rules[rule_index].quota_bytes();
-                if used >= limit {
-                    println!(
-                        "当前周期已用流量仍超过配额（{} >= {}），重新启用后可能再次自动禁用。",
-                        quota::format_bytes(used),
-                        quota::format_bytes(limit)
-                    );
-                }
-                let mut quota_state = quota::QuotaState::load(&config.quota.state_file);
-                quota_state.clear_for_rule(&rule_id);
-                if let Err(e) = quota_state.save(&config.quota.state_file) {
-                    warn!(
-                        "重置 quota 通知去重状态失败 ({}): {e}",
-                        config.quota.state_file
-                    );
-                }
-            }
-            config.rules[rule_index].set_enabled(true);
-        }
-        "2" => config.rules[rule_index].set_enabled(false),
+    let enabled = match action.trim() {
+        "1" => true,
+        "2" => false,
         "0" => return Ok(()),
         _ => {
             println!("未知选项: {}", action.trim());
-            wait_enter_to_return()?;
-            return Ok(());
+            return wait_enter_to_return();
         }
-    }
-
-    save_toml_config(path, &config, "rule.toggle")?;
-    let now_enabled = config.rules[rule_index].enabled();
-    audit_cli(
-        path,
-        if now_enabled {
-            "rule.enable"
-        } else {
-            "rule.disable"
-        },
-        AuditResult::Ok,
-        json!({"index": rule_index}),
-    );
-    println!("规则已{}。", if now_enabled { "启用" } else { "禁用" });
-    print_config_saved_hint(path, "rule.toggle");
-    wait_enter_to_return()?;
-    Ok(())
+    };
+    batch::toggle(path, config, [rule_index].into(), enabled, false)
 }
 
 pub(crate) fn parse_port(value: &str) -> Result<u16, io::Error> {
@@ -7605,17 +7721,6 @@ pub(crate) fn parse_port(value: &str) -> Result<u16, io::Error> {
         ));
     }
     Ok(port)
-}
-
-pub(crate) fn parse_domain(value: &str) -> Result<String, io::Error> {
-    let domain = value.trim();
-    if domain.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "domain 不能为空",
-        ));
-    }
-    Ok(domain.to_string())
 }
 
 pub(crate) fn parse_protocol(value: &str) -> Result<Protocol, io::Error> {
@@ -7656,6 +7761,28 @@ fn print_snat_ip_hint() {
     println!("SNAT IP:");
     println!("  留空 = 使用全局/默认 SNAT");
     println!("  填写 = 该规则转发流量固定 SNAT 到指定 IPv4");
+}
+
+fn prompt_new_rule_extras(
+    ip_version: IpVersion,
+    mut read: impl FnMut(&str) -> Result<String, io::Error>,
+) -> Result<RuleExtras, io::Error> {
+    let snat_ip = if ip_version == IpVersion::V4 {
+        print_snat_ip_hint();
+        println!("不需要固定出口时直接按回车；规则备注在下一步填写。");
+        loop {
+            let value = read("固定出口 IPv4 snat_ip [可选，留空默认]: ")?;
+            match parse_optional_snat_ip(&value) {
+                Ok(snat_ip) => break snat_ip,
+                Err(e) => println!("输入无效：{e}。请重新输入 IPv4，或直接回车使用默认出口。"),
+            }
+        }
+    } else {
+        println!("仅 IPv4 规则支持固定出口，当前规则使用默认出口。");
+        None
+    };
+    let comment = parse_optional_comment(&read("规则备注 comment [可留空]: ")?);
+    Ok(RuleExtras { snat_ip, comment })
 }
 
 pub(crate) fn parse_optional_snat_ip(value: &str) -> Result<Option<String>, io::Error> {
@@ -8290,7 +8417,7 @@ tcp   LISTEN 0      128    127.0.0.1:40000    0.0.0.0:*     users:(("other",pid=
         )
         .unwrap();
 
-        assert!(backup.is_some(), "rule.edit must create a config backup");
+        assert!(backup.is_file(), "rule.edit must create a config backup");
         let audit = std::fs::read_to_string(&audit_file).unwrap();
         assert!(audit.contains("\"action\":\"config.write.success\""));
         assert!(audit.contains("\"reason\":\"rule.edit\""));
@@ -8477,6 +8604,7 @@ tcp   LISTEN 0      128    127.0.0.1:40000    0.0.0.0:*     users:(("other",pid=
                 last_apply_status: "ok".to_string(),
             }],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         state.save(last_good_path.to_str().unwrap()).unwrap();
 
@@ -8661,6 +8789,7 @@ ip_version = "ipv4"
                 },
             ],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         state.save(last_good_path.to_str().unwrap()).unwrap();
 
@@ -8720,7 +8849,7 @@ domain = "a.example.com"
     fn validates_inputs() {
         assert!(parse_port("0").is_err());
         assert!(parse_port("65536").is_err());
-        assert!(parse_domain("   ").is_err());
+        assert!(validate_target_address("   ").is_err());
         assert!(parse_protocol("icmp").is_err());
         assert!(parse_ip_version("both").is_err());
         assert!(validate_access_entry("192.0.2.1").is_ok());
@@ -8746,6 +8875,65 @@ domain = "a.example.com"
                 parse_optional_snat_ip(value).is_err(),
                 "expected invalid snat_ip input: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn new_rule_extras_skip_ipv4_snat_for_other_families() {
+        for version in [IpVersion::V6, IpVersion::All] {
+            let extras = prompt_new_rule_extras(version, |prompt| {
+                assert!(prompt.contains("comment"));
+                Ok("aly-sp".into())
+            })
+            .unwrap();
+            assert_eq!(extras.comment.as_deref(), Some("aly-sp"));
+            assert_eq!(extras.snat_ip, None);
+        }
+    }
+
+    #[test]
+    fn new_rule_extras_retries_snat_and_keeps_comment() {
+        for snat in ["", "198.51.100.20"] {
+            let mut values = ["aly-sp", "2001:db8::1", snat, "aly-sp"].into_iter();
+            let extras =
+                prompt_new_rule_extras(IpVersion::V4, |_| Ok(values.next().unwrap().to_string()))
+                    .unwrap();
+            assert_eq!(
+                extras.snat_ip.as_deref(),
+                if snat.is_empty() { None } else { Some(snat) }
+            );
+            assert_eq!(extras.comment.as_deref(), Some("aly-sp"));
+            assert!(values.next().is_none());
+        }
+    }
+
+    #[test]
+    fn new_rule_extras_propagates_prompt_errors() {
+        for retry in [false, true] {
+            for kind in [
+                io::ErrorKind::UnexpectedEof,
+                io::ErrorKind::PermissionDenied,
+            ] {
+                let mut calls = 0;
+                let result = prompt_new_rule_extras(IpVersion::V4, |_| {
+                    calls += 1;
+                    assert!(
+                        calls <= if retry { 2 } else { 1 },
+                        "unexpected prompt retry"
+                    );
+                    if retry && calls == 1 {
+                        Ok("aly-sp".to_string())
+                    } else {
+                        Err(io::Error::new(kind, "input unavailable"))
+                    }
+                });
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => panic!("prompt error should be returned"),
+                };
+                assert_eq!(error.kind(), kind);
+                assert_eq!(calls, if retry { 2 } else { 1 });
+            }
         }
     }
 
@@ -9522,6 +9710,7 @@ domain = "a.example.com"
                 last_apply_status: "ok".to_string(),
             }],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         state.save(path.to_str().unwrap()).unwrap();
 
@@ -9562,6 +9751,8 @@ domain = "a.example.com"
             "rule.add.range",
             "rule.delete",
             "rule.toggle",
+            "rule.copy",
+            "rule.batch.toggle",
             "access_control.update",
             "dynamic_whitelist.domain.add",
             "dynamic_whitelist.domain.delete",
@@ -9702,7 +9893,7 @@ refresh_interval_seconds = 120
     }
 
     #[test]
-    fn rule_delete_save_hint_mentions_backup_skip_and_omits_backup_dir() {
+    fn rule_delete_save_hint_shows_backup_dir() {
         let dir = std::env::temp_dir().join(format!(
             "nat-hint-rule-delete-{}-{}",
             std::process::id(),
@@ -9722,12 +9913,8 @@ refresh_interval_seconds = 120
             format_nft_affecting_save_hint_lines(toml_path.to_str().unwrap(), "rule.delete")
                 .join("\n");
         assert!(lines.contains("已安全保存配置到"));
-        assert!(lines.contains("本次操作为删除规则，已按策略跳过自动备份。"));
+        assert!(lines.contains(CONFIG_BACKUP_DIR));
         assert!(lines.contains("nat.service 通常会自动检测配置变化"));
-        assert!(
-            !lines.contains("备份目录："),
-            "rule.delete 提示不应显示备份目录: {lines}"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10351,6 +10538,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
                 last_apply_status: "ok".to_string(),
             }],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         state.save(path.to_str().unwrap()).unwrap();
 
@@ -10410,6 +10598,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
                 last_apply_status: "ok".to_string(),
             }],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         state.save(path.to_str().unwrap()).unwrap();
 
@@ -10479,6 +10668,39 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
             quota_action: nat_common::QuotaAction::default(),
         });
         cfg
+    }
+
+    #[test]
+    fn target_ddns_status_reads_legacy_cache_without_writing_or_guessing_counts() {
+        let dir = safe_write_dir("ddns-status");
+        let mut config = sample_single_rule_config("test.invalid");
+        config.last_good.file = dir.join("state.json").to_string_lossy().into_owned();
+        let legacy = r#"{"rules":[{"rule_id":"r3","domain":"test.invalid",
+            "last_good_ip":"192.0.2.1","last_resolved_at":"2026-05-19T12:00:00Z"}]}"#;
+        fs::write(&config.last_good.file, legacy).unwrap();
+        let lines = target_ddns_status(&config).join("\n");
+        assert!(lines.contains("192.0.2.1（仅旧缓存）"));
+        assert!(lines.contains("连续失败: 未记录"));
+        assert_eq!(fs::read_to_string(&config.last_good.file).unwrap(), legacy);
+
+        let mut state = LastGoodState::try_load(&config.last_good.file).unwrap();
+        let key = last_good::rule_key_for_cell(&config.rules[0]).unwrap();
+        state.ddns.insert(
+            key,
+            last_good::DdnsStatus {
+                current_ip: Some("192.0.2.1".into()),
+                last_success_at: None,
+                consecutive_failures: 2,
+            },
+        );
+        state.save(&config.last_good.file).unwrap();
+        let lines = target_ddns_status(&config).join("\n");
+        assert!(lines.contains("192.0.2.1（缓存回退）"));
+        assert!(lines.contains("连续失败: 2"));
+        assert!(lines.contains("2026-05-19"));
+        config.last_good.enabled = false;
+        assert!(target_ddns_status(&config)[0].contains("last_good 已关闭"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -10910,18 +11132,14 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
             file: audit_file.to_string_lossy().to_string(),
             ..Default::default()
         };
-        let backup_path = match safe_write_config_to(
+        let backup_path = safe_write_config_to(
             &backup_dir,
             &audit_cfg,
             target.to_str().unwrap(),
             "new = true\n",
             "telegram.toggle",
         )
-        .unwrap()
-        {
-            Some(path) => path,
-            None => panic!("telegram.toggle should create backup"),
-        };
+        .unwrap();
         // 目标文件已更新；备份目录里有按 reason 命名的 .bak
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new = true\n");
         assert!(backup_path.starts_with(&backup_dir));
@@ -10945,41 +11163,8 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
     }
 
     #[test]
-    fn safe_write_rule_delete_skips_backup_but_writes_atomically_and_audits() {
-        let dir = safe_write_dir("rule-delete-skip-backup");
-        let backup_dir = dir.join("backup");
-        let audit_file = dir.join("audit.log");
-        let target = dir.join("nat.toml");
-        std::fs::write(&target, "old = true\n").unwrap();
-        let audit_cfg = nat_common::AuditConfig {
-            enabled: true,
-            file: audit_file.to_string_lossy().to_string(),
-            ..Default::default()
-        };
-        let backup_path = safe_write_config_to(
-            &backup_dir,
-            &audit_cfg,
-            target.to_str().unwrap(),
-            "new = true\n",
-            "rule.delete",
-        )
-        .unwrap();
-        assert!(backup_path.is_none(), "rule.delete 不应返回备份路径");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new = true\n");
-        assert!(
-            !backup_dir.exists(),
-            "rule.delete 不应创建备份目录: {}",
-            backup_dir.display()
-        );
-        let raw = std::fs::read_to_string(&audit_file).unwrap();
-        assert!(raw.contains("\"action\":\"config.write.success\""));
-        assert!(raw.contains("\"reason\":\"rule.delete\""));
-        assert!(raw.contains("\"backup_skipped\":true"));
-        assert!(raw.contains("\"backup_skip_reason\":\"rule.delete\""));
-        assert!(
-            !raw.contains("\"backup\":"),
-            "rule.delete audit 不应写不存在的 backup 字段: {raw}"
-        );
+    fn safe_write_rule_delete_preserves_previous_config() {
+        assert_reason_still_creates_backup("rule.delete");
     }
 
     fn assert_reason_still_creates_backup(reason: &str) {
@@ -11000,9 +11185,11 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
             "new = true\n",
             reason,
         )
-        .unwrap()
-        .unwrap_or_else(|| panic!("{reason} should create backup"));
-        assert!(backup_path.exists(), "{reason} backup should exist");
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).unwrap(),
+            "old = true\n"
+        );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new = true\n");
         let raw = std::fs::read_to_string(&audit_file).unwrap();
         assert!(raw.contains("\"action\":\"config.write.success\""));
@@ -11035,6 +11222,12 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
 
     #[test]
     fn safe_write_config_to_when_backup_fails_keeps_original() {
+        for reason in ["rule.add.single", "rule.delete"] {
+            assert_backup_failure_keeps_original(reason);
+        }
+    }
+
+    fn assert_backup_failure_keeps_original(reason: &str) {
         // 备份目录用一个普通文件占位 → fs::create_dir_all 失败
         let dir = safe_write_dir("backup-fail");
         let blocker_parent = dir.join("blocker-as-dir");
@@ -11054,7 +11247,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
             &audit_cfg,
             target.to_str().unwrap(),
             "new = true\n",
-            "rule.add.single",
+            reason,
         );
         assert!(result.is_err(), "backup 失败应当返回 Err");
         // 旧 nat.toml 必须保持不变
@@ -11770,11 +11963,79 @@ HTTP/2 200
     }
 
     #[test]
+    fn file_whitelist_query_summary_detail_and_guard_use_the_same_sources() {
+        let file = safe_write_dir("file-whitelist").join("ips.txt");
+        let content = "# office\n192.0.2.1\n192.0.2.1\n198.51.100.0/24\n2001:db8::/64\n";
+        std::fs::write(&file, content).unwrap();
+        let mut cfg = source_query_config(AccessControlMode::Whitelist, &[], true, 24);
+        cfg.dynamic_whitelist.domains.clear();
+        cfg.dynamic_whitelist.resolve_ipv6 = false;
+        cfg.dynamic_whitelist.file_sources = vec![file.to_string_lossy().to_string()];
+        let state = DynamicWhitelistState::default();
+        let files = dynamic_whitelist::file_sources_for_config(&cfg.dynamic_whitelist).unwrap();
+        assert!(!whitelist_empty_lock_warning_needed(&cfg, &state, &files));
+        let hit = query_lines(&cfg, &state, "198.51.100.99");
+        assert!(hit.contains("文件白名单 198.51.100.0/24"));
+        assert!(!hit.contains("扩展网段"));
+        assert!(hit.contains("允许：是"));
+        assert!(query_lines(&cfg, &state, "192.0.2.2").contains("允许：否"));
+        assert!(query_lines(&cfg, &state, "2001:db8::1").contains("允许：是"));
+        let brief = format_dynamic_whitelist_brief_lines(&cfg, &state).join("\n");
+        assert!(brief.contains("effective sources: 3"));
+        assert!(!brief.contains("没有配置 DDNS") && !brief.contains("警告"));
+        let access = format_access_control_brief_lines_with_state(&cfg, &state).join("\n");
+        assert!(access.contains("effective sources: 3") && !access.contains("warning:"));
+        let detail = format_dynamic_whitelist_detail_lines(&cfg, &state).join("\n");
+        assert!(detail.contains("ips.txt") && detail.contains("2001:db8::/64"));
+        cfg.access_control.mode = AccessControlMode::Blacklist;
+        cfg.access_control.entries = vec!["192.0.2.1".to_string()];
+        assert!(query_lines(&cfg, &state, "192.0.2.1").contains("允许：否"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), content);
+    }
+
+    #[test]
+    fn file_whitelist_status_deduplicates_ddns_and_file_entries() {
+        let file = safe_write_dir("file-ddns").join("ips.txt");
+        std::fs::write(&file, "203.0.113.0/24\n192.0.2.1\n").unwrap();
+        let mut cfg = source_query_config(AccessControlMode::Whitelist, &[], true, 24);
+        cfg.dynamic_whitelist.file_sources = vec![file.to_string_lossy().to_string()];
+        let state = dynamic_state_with_home(&["203.0.113.10"], &["203.0.113.0/24"]);
+        let status = format_dynamic_whitelist_status_lines(&cfg, &state).join("\n");
+        assert!(status.contains("当前 raw IP 数量: 1"));
+        assert!(status.contains("当前 effective sources 数量: 2"));
+    }
+
+    #[test]
+    fn file_whitelist_missing_invalid_and_disabled_are_distinct() {
+        let file = safe_write_dir("file-errors").join("ips.txt");
+        let mut cfg = source_query_config(AccessControlMode::Whitelist, &[], true, 32);
+        cfg.dynamic_whitelist.file_sources = vec![file.to_string_lossy().to_string()];
+        let state = DynamicWhitelistState::default();
+        let files = dynamic_whitelist::file_sources_for_config(&cfg.dynamic_whitelist).unwrap();
+        assert!(whitelist_empty_lock_warning_needed(&cfg, &state, &files));
+        assert!(query_lines(&cfg, &state, "192.0.2.1").contains("允许：否"));
+        assert!(!file.exists());
+        std::fs::write(&file, "192.0.2.1\ninvalid\n").unwrap();
+        let error = format_source_ip_match_lines(&cfg, &state, "192.0.2.1").unwrap_err();
+        assert!(error.contains("ips.txt:2"));
+        let status = format_dynamic_whitelist_status_lines(&cfg, &state).join("\n");
+        assert!(status.contains("ips.txt:2") && !status.contains("WARN："));
+        cfg.dynamic_whitelist.enabled = false;
+        assert!(query_lines(&cfg, &state, "192.0.2.1").contains("允许：否"));
+        assert!(
+            format_dynamic_whitelist_detail_lines(&cfg, &state)
+                .join("\n")
+                .contains("未读取文件来源")
+        );
+    }
+
+    #[test]
     fn whitelist_empty_lock_warning_triggers_without_static_or_dynamic_ip() {
         let cfg = source_query_config(AccessControlMode::Off, &[], true, 32);
         assert!(whitelist_empty_lock_warning_needed(
             &cfg,
-            &DynamicWhitelistState::default()
+            &DynamicWhitelistState::default(),
+            &[]
         ));
     }
 
@@ -11785,6 +12046,7 @@ HTTP/2 200
             "/tmp/not-used-nat.toml",
             &mut cfg,
             &DynamicWhitelistState::default(),
+            &[],
             false,
         );
         assert_eq!(result, WhitelistModeApplyResult::CancelledByEmptyWarning);
@@ -11809,6 +12071,7 @@ HTTP/2 200
             toml_path.to_str().unwrap(),
             &mut cfg,
             &DynamicWhitelistState::default(),
+            &[],
             true,
         );
         assert_eq!(result, WhitelistModeApplyResult::Applied);

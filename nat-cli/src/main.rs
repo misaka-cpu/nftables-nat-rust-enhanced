@@ -13,8 +13,6 @@ mod telegram;
 use chrono::Local;
 use clap::Parser;
 use log::{error, info, warn};
-#[cfg(test)]
-use nat_common::last_good::ResolutionEvent;
 use nat_common::{
     Args, AuditConfig, DdnsConfig, DnsConfig, DynamicWhitelistConfig, EgressControlConfig,
     GeoIpConfig, LastGoodConfig, MssClampConfig, QuotaConfig, SnatConfig, StatsConfig,
@@ -24,7 +22,7 @@ use nat_common::{
         self, DynamicWhitelistEvent, DynamicWhitelistRefreshResult, DynamicWhitelistState,
     },
     geoip,
-    last_good::{self, LastGoodState, ResolutionLog},
+    last_good::{self, LastGoodState, ResolutionEvent, ResolutionLog},
     logger, stats as traffic_stats,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -305,6 +303,12 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             ) {
                 Ok(script) => script,
                 Err(e) => {
+                    persist_ddns_refresh(
+                        &last_good_config,
+                        &mut last_good_state,
+                        &resolution_log.drain(),
+                        false,
+                    );
                     error!(
                         "解析域名或生成 nftables 脚本失败，保持上一版已应用规则并等待下一次解析: {e}"
                     );
@@ -326,7 +330,15 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             let resolution_events = resolution_log.drain();
             audit_resolution_events(&audit_config, &resolution_events);
             last_ddns_refresh = Some(loop_now);
-            prepare::check_and_prepare()?;
+            let mut finish_refresh = |applied| {
+                persist_ddns_refresh(
+                    &last_good_config,
+                    &mut last_good_state,
+                    &resolution_events,
+                    applied,
+                )
+            };
+            prepare::check_and_prepare().inspect_err(|_| finish_refresh(false))?;
             let current_script_hash = nat_common::stable_script_hash(&script);
             if latest_script_hash != Some(current_script_hash) {
                 if stats_config.enabled {
@@ -342,12 +354,13 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                     "nftables脚本如下（script_hash={}）：\n{script}",
                     nat_common::hash::format_hash_hex(current_script_hash)
                 );
-                let f = File::create(FILE_NAME_SCRIPT);
-                if let Ok(mut file) = f {
-                    file.write_all(script.as_bytes())?;
-                }
+                File::create(FILE_NAME_SCRIPT)
+                    .and_then(|mut file| file.write_all(script.as_bytes()))
+                    .inspect_err(|_| finish_refresh(false))?;
 
-                match apply_nft_script(FILE_NAME_SCRIPT) {
+                let result = apply_nft_script(FILE_NAME_SCRIPT);
+                finish_refresh(result.is_ok());
+                match result {
                     Ok(()) => {
                         audit::log_event(
                             &audit_config,
@@ -358,17 +371,6 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                                 "script_hash": nat_common::hash::format_hash_hex(current_script_hash),
                             }),
                         );
-                        last_good::update_state_from_events(
-                            &mut last_good_state,
-                            &resolution_events,
-                            "ok",
-                            chrono::Utc::now(),
-                        );
-                        if last_good_config.enabled
-                            && let Err(e) = last_good_state.save(&last_good_config.file)
-                        {
-                            warn!("写入 last-good 缓存失败 ({}): {e}", last_good_config.file);
-                        }
                     }
                     Err(e) => {
                         audit::log_event(
@@ -386,6 +388,8 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                 }
                 latest_script_hash = Some(current_script_hash);
                 info!("WAIT:等待配置或目标IP发生改变....\n");
+            } else {
+                finish_refresh(false);
             }
         }
 
@@ -544,13 +548,32 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
         &runtime_config.last_good,
         &last_good_state,
         &resolution_log,
-    )?;
+    )
+    .inspect_err(|_| {
+        persist_ddns_refresh(
+            &runtime_config.last_good,
+            &mut last_good_state,
+            &resolution_log.drain(),
+            false,
+        )
+    })?;
     let resolution_events = resolution_log.drain();
     audit_resolution_events(&runtime_config.audit, &resolution_events);
-    prepare::check_and_prepare()?;
-    let mut file = File::create(FILE_NAME_SCRIPT)?;
-    file.write_all(script.as_bytes())?;
-    match apply_nft_script(FILE_NAME_SCRIPT) {
+    let mut finish_refresh = |applied| {
+        persist_ddns_refresh(
+            &runtime_config.last_good,
+            &mut last_good_state,
+            &resolution_events,
+            applied,
+        )
+    };
+    prepare::check_and_prepare().inspect_err(|_| finish_refresh(false))?;
+    let mut file = File::create(FILE_NAME_SCRIPT).inspect_err(|_| finish_refresh(false))?;
+    file.write_all(script.as_bytes())
+        .inspect_err(|_| finish_refresh(false))?;
+    let result = apply_nft_script(FILE_NAME_SCRIPT);
+    finish_refresh(result.is_ok());
+    match result {
         Ok(()) => {
             audit::log_event(
                 &runtime_config.audit,
@@ -558,20 +581,6 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
                 AuditResult::Ok,
                 serde_json::json!({"script_path": FILE_NAME_SCRIPT, "trigger": "ddns.refresh"}),
             );
-            last_good::update_state_from_events(
-                &mut last_good_state,
-                &resolution_events,
-                "ok",
-                chrono::Utc::now(),
-            );
-            if runtime_config.last_good.enabled
-                && let Err(e) = last_good_state.save(&runtime_config.last_good.file)
-            {
-                warn!(
-                    "写入 last-good 缓存失败 ({}): {e}",
-                    runtime_config.last_good.file
-                );
-            }
             Ok(())
         }
         Err(e) => {
@@ -592,6 +601,27 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
 
 // v0.6.1：audit_resolution_events 已搬到 `runtime` 模块。
 use runtime::audit_resolution_events;
+
+fn persist_ddns_refresh(
+    config: &LastGoodConfig,
+    state: &mut LastGoodState,
+    events: &[ResolutionEvent],
+    applied: bool,
+) {
+    if !config.enabled {
+        return;
+    }
+    let now = chrono::Utc::now();
+    let observed = state.record_ddns(events, now);
+    if applied {
+        last_good::update_state_from_events(state, events, "ok", now);
+    }
+    if (observed || applied)
+        && let Err(e) = state.save(&config.file)
+    {
+        warn!("写入 last-good 缓存失败 ({}): {e}", config.file);
+    }
+}
 
 fn prune_last_good_state_for_runtime_cells(
     last_good_config: &LastGoodConfig,
@@ -1618,6 +1648,35 @@ file = "{}"
     }
 
     #[test]
+    fn check_only_propagates_nft_failure_without_applying() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let fake = FakeNftEnv::new("check-only-rejected");
+        fs::write(&fake.check_fail_marker, "").unwrap();
+        let allow = fake.root.join("allow.txt");
+        fs::write(&allow, "203.0.113.10\n").unwrap();
+        let config = write_check_only_toml(&fake.root, &allow);
+        let preview = fake.root.join("preview.nft");
+        let args = Args::try_parse_from([
+            "nat",
+            "--toml",
+            config.to_str().unwrap(),
+            "--check-only",
+            "--output-script",
+            preview.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let err = run_check_only_with(&args, fake.nft_bin.to_str().unwrap()).unwrap_err();
+
+        assert!(err.to_string().contains("mock check failed"));
+        assert_eq!(
+            fake.log_lines(),
+            vec![format!("-c -f {}", preview.display())]
+        );
+        assert!(preview.is_file());
+    }
+
+    #[test]
     fn check_only_rejects_invalid_file_source_before_nft() {
         let _guard = TEST_LOCK.lock().unwrap();
         let fake = FakeNftEnv::new("check-only-invalid");
@@ -1730,6 +1789,57 @@ file = "{}"
                 .any(|line| line.starts_with("-f ") && line.contains("managed-rollback-"))
         );
         assert!(lines.iter().all(|line| !line.contains("flush ruleset")));
+    }
+
+    #[test]
+    fn ddns_refresh_persists_failures_and_recovery_without_renewing_fallback() {
+        let dir = temp_file_source_dir("ddns-status");
+        let mut config = LastGoodConfig {
+            file: dir.join("state.json").to_string_lossy().into_owned(),
+            enabled: false,
+            ..Default::default()
+        };
+        let mut state = LastGoodState::default();
+        let live = [ResolutionEvent::LiveResolved {
+            rule_id: "r0".into(),
+            rule_key: Some("key".into()),
+            comment: None,
+            domain: "test.invalid".into(),
+            ip: "192.0.2.1".into(),
+        }];
+        persist_ddns_refresh(&config, &mut state, &live, true);
+        assert!(!dir.exists());
+        assert!(state.ddns.is_empty());
+
+        config.enabled = true;
+        persist_ddns_refresh(&config, &mut state, &live, true);
+        let mut state = LastGoodState::try_load(&config.file).unwrap();
+        let applied = state.rules.clone();
+        let original_time = applied[0].last_resolved_at;
+        assert_eq!(state.ddns["key"].last_success_at, Some(original_time));
+        let fallback = ResolutionEvent::LastGoodUsed {
+            rule_id: "r0".into(),
+            rule_key: Some("key".into()),
+            comment: None,
+            domain: "test.invalid".into(),
+            ip: "192.0.2.1".into(),
+            original_error: "timeout".into(),
+        };
+        let events = [fallback.clone(), fallback];
+        for count in 1..=2 {
+            persist_ddns_refresh(&config, &mut state, &events, false);
+            state = LastGoodState::try_load(&config.file).unwrap();
+            let status = &state.ddns["key"];
+            assert_eq!(status.consecutive_failures, count);
+            assert_eq!(status.current_ip.as_deref(), Some("192.0.2.1"));
+            assert_eq!(status.last_success_at, Some(original_time));
+        }
+        persist_ddns_refresh(&config, &mut state, &live, false);
+        let state = LastGoodState::try_load(&config.file).unwrap();
+        assert_eq!(state.ddns["key"].consecutive_failures, 0);
+        assert_eq!(state.rules, applied);
+        assert_eq!(state.last_success_at, Some(original_time));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

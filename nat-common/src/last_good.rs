@@ -8,7 +8,7 @@ use crate::{IpVersion, LastGoodConfig, NftCell, Protocol};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
@@ -48,6 +48,16 @@ pub struct LastGoodState {
     pub rules: Vec<LastGoodRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good_nft_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ddns: BTreeMap<String, DdnsStatus>,
+}
+
+/// 每条目标域名规则最近一次刷新结果。只供诊断，不参与回退决策。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DdnsStatus {
+    pub current_ip: Option<String>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub consecutive_failures: u32,
 }
 
 /// 当前配置中一条可使用 last-good 的规则身份。
@@ -123,16 +133,45 @@ impl LastGoodState {
         self.lookup_by_key(rule_key)
     }
 
+    /// 每轮按 rule_key 计一次。解析成功不等于 nft 已应用，不能更新回退缓存。
+    pub fn record_ddns(&mut self, events: &[ResolutionEvent], now: DateTime<Utc>) -> bool {
+        let mut seen = BTreeSet::new();
+        for event in events {
+            let (key, ip, success) = match event {
+                ResolutionEvent::LiveResolved { rule_key, ip, .. } => (rule_key, Some(ip), true),
+                ResolutionEvent::LastGoodUsed { rule_key, ip, .. } => (rule_key, Some(ip), false),
+                ResolutionEvent::ResolveFailedNoCache { rule_key, .. } => (rule_key, None, false),
+                ResolutionEvent::EgressSkipped { .. } => continue,
+            };
+            let Some(key) = key else { continue };
+            if !seen.insert(key) {
+                continue;
+            }
+            let status = self.ddns.entry(key.clone()).or_default();
+            status.current_ip = ip.cloned();
+            if success {
+                status.last_success_at = Some(now);
+                status.consecutive_failures = 0;
+            } else {
+                status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+            }
+        }
+        !seen.is_empty()
+    }
+
     pub fn prune_stale_rules(
         &mut self,
         identities: &[LastGoodRuleIdentity],
     ) -> LastGoodPruneResult {
         let before = self.rules.len();
-        let mut changed = false;
+        let previous_ddns_count = self.ddns.len();
         let identities_by_key: BTreeMap<&str, &LastGoodRuleIdentity> = identities
             .iter()
             .map(|identity| (identity.rule_key.as_str(), identity))
             .collect();
+        self.ddns
+            .retain(|key, _| identities_by_key.contains_key(key.as_str()));
+        let mut changed = self.ddns.len() != previous_ddns_count;
         let mut current_domain_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut current_by_domain: BTreeMap<String, &LastGoodRuleIdentity> = BTreeMap::new();
         for identity in identities {
@@ -552,6 +591,7 @@ mod tests {
                 last_apply_status: "ok".to_string(),
             }],
             last_good_nft_hash: Some("deadbeef".to_string()),
+            ..Default::default()
         };
         state.save(path.to_str().unwrap()).unwrap();
         let loaded = LastGoodState::load(path.to_str().unwrap());
@@ -654,6 +694,26 @@ mod tests {
     }
 
     #[test]
+    fn ddns_failure_without_cache_is_diagnostic_only_and_pruned_with_rule() {
+        let mut state = LastGoodState::default();
+        let events = [ResolutionEvent::ResolveFailedNoCache {
+            rule_id: "r0".into(),
+            rule_key: Some("key".into()),
+            comment: None,
+            domain: "test.invalid".into(),
+            original_error: "timeout".into(),
+        }];
+        assert!(state.record_ddns(&events, dt("2026-05-19T12:00:00Z")));
+        assert!(state.rules.is_empty());
+        let status = &state.ddns["key"];
+        assert_eq!(status.current_ip, None);
+        assert_eq!(status.last_success_at, None);
+        assert_eq!(status.consecutive_failures, 1);
+        assert!(state.prune_stale_rules(&[]).changed);
+        assert!(state.ddns.is_empty());
+    }
+
+    #[test]
     fn prune_removes_deleted_rule_and_rekeys_remaining() {
         let before_rules = vec![
             single_rule(30080, 80, "a.example.com"),
@@ -669,6 +729,7 @@ mod tests {
                 cached_rule("r2", &before[2].rule_key, "c.example.com", "10.0.0.3"),
             ],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         let after_rules = vec![
             single_rule(30080, 80, "a.example.com"),
@@ -713,6 +774,7 @@ mod tests {
                 },
             ],
             last_good_nft_hash: None,
+            ..Default::default()
         };
         let result = state.prune_stale_rules(&after);
         assert_eq!(result.removed, 2);

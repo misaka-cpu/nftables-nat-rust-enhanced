@@ -2165,6 +2165,13 @@ mod tests {
     }
 
     #[test]
+    fn output_script_requires_check_only() {
+        let err = Args::try_parse_from(["nat", "--output-script", "preview.nft"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(err.to_string().contains("--check-only"));
+    }
+
+    #[test]
     fn args_parse_check_only_and_output_script() {
         let args = Args::try_parse_from([
             "nat",

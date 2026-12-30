@@ -2,7 +2,9 @@
 
 CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口转发、DDNS 目标、来源白名单、SNAT、Stats/quota 和安全回滚。
 
-当前版本：**v0.8.10**。在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
+当前稳定版为 **v0.9.0**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
+
+[v0.9.0 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.0) · 新增规则搜索、复制、批量启停、目标 DDNS 状态、文件白名单和规则预览。
 
 - release 预编译安装，普通 VPS 不用编译 Rust
 - 只管理本项目的 `self-nat` / `self-filter` 表，不 `flush ruleset`
@@ -12,14 +14,14 @@ CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口
 ## 快速安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.8.10 --enter-menu
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.0 --enter-menu
 ```
 
 安装后会部署 `/usr/local/bin/nat` 与 `nat.service`，保留或创建 `/etc/nat.toml` 并启动服务。常用命令：
 
 ```bash
 nat --menu                              # 进入管理菜单
-nat --version                           # 例如 nat v0.8.10
+nat --version                           # 例如 nat v0.9.0
 systemctl status nat --no-pager -l
 ```
 
@@ -54,12 +56,12 @@ systemctl status nat --no-pager -l
 | per-rule snat_ip | 指定某条 IPv4 规则固定走某个出口 IP |
 | 测试连通性 | nft 应用状态 + 目标连通性 + 本机侧 SNAT/出口诊断 |
 | access_control | 来源 IP/CIDR 白名单或黑名单 |
-| dynamic_whitelist | 解析自有 DDNS 域名并入来源白名单 |
+| dynamic_whitelist | 解析自有 DDNS 域名并入来源白名单，还支持读取本机文件 |
 | GeoIP | 可选限制转发端口 / SSH 只允许中国大陆 IPv4 |
 | egress_control | 限制本机能转发到哪些目标 IP/CIDR |
 | Stats / quota | 按规则统计流量，超额自动禁用规则 |
 | audit log | 记录配置修改、apply、quota 等事件，敏感字段脱敏 |
-| Telegram | 关键事件通知，带超时，不阻塞主循环 |
+| Telegram | 关键事件通知，调用有超时，发送失败时记录警告 |
 | SNAT / MSS | 源地址改写（masquerade / fixed / off）与 TCP MSS clamp |
 | 安装来源 | release / 自建 mirror / 离线 binary / 离线 asset |
 
@@ -70,6 +72,7 @@ systemctl status nat --no-pager -l
 `nat --menu` 常用入口：
 
 - **添加 / 编辑规则**：增改入口端口、目标、协议、启用状态、备注；添加时尽力用 `ss` 检测入口端口占用。
+  添加 IPv4 规则时，在“固定出口 IPv4”处直接回车即可沿用全局 SNAT，下一项再填规则备注。IPv6 或双栈规则自动跳过固定出口。单端口或端口段的端口、目标地址、协议、IP 版本和固定出口填错时，只重问出错的项目。
 - **测试转发规则连通性**：查看规则是否已应用到 nft、目标 TCP/UDP 连通性，以及 SNAT 出口诊断。
 - **查看 Stats 流量统计**：每日 / 每月 / 每规则流量，可设规则配额。
 - **白名单 / 黑名单管理**：查看来源策略、查询某来源 IP 是否命中、按确认加入 SSH 来源。
@@ -77,11 +80,36 @@ systemctl status nat --no-pager -l
 
 完整菜单见 [常用菜单说明](#常用菜单说明)。CLI 改配置时只写 `/etc/nat.toml`，由 `nat.service` 每 `ddns.refresh_interval_seconds`（默认 300 秒）检测并安全应用；刚改完想立即生效用 `systemctl restart nat`。
 
+## 管理多条转发规则（v0.9.0）
+
+- 菜单 22 支持按端口、域名、IP 或备注搜索，结果包括已禁用的转发规则。可选编辑、复制、启停、测试连通性或删除。
+- 菜单 23 支持多选和范围，自动去重并跳过已是目标状态的规则。确认后一次备份、一次保存。单条和批量启用都会检查与其他已启用规则的冲突。
+- 菜单 9 可在刷新前查看上次目标域名解析结果、上次成功时间和连续失败次数。启用 `last_good` 时才持久化，旧缓存的未知次数显示为未记录。
+
+例如，在菜单 22 输入 `aly-sp`，选择匹配的规则编号，再选 2 复制。只改入口端口时，其余问题按回车沿用原值。沿用配额设置，副本不会复制流量统计。若入口端口、协议和 IP 版本与已启用规则重叠，可先把副本切为禁用状态。
+
+菜单 23 输入 `1,3-5` 选择第 1、3、4、5 条，输入 `0` 返回。菜单 22 和 23 使用与编辑菜单一致的编号，从 1 开始，按原配置顺序排列。两者都不操作 Drop 过滤规则。取消、输入越界或启用冲突不会写入配置。批量备份可在菜单 11 恢复整份配置。
+
+菜单 9 展示已启用的域名目标，按回车可只看状态并取消刷新。缓存回退会单独标识。解析成功与转发规则应用成功分别记录，配置只读预览不会改变失败次数。
+
+## 预览与检查规则
+
+用有权运行 nftables 的账户执行以下命令。要在应用前检查改动，请使用独立的配置副本，避免运行中的服务自动加载它。
+
+```bash
+preview_dir="$(mktemp -d)" || exit 1
+nat --toml ./candidate.toml --check-only --output-script "$preview_dir/preview.nft"
+```
+
+把 `./candidate.toml` 换成待检查的配置路径。命令生成预览，调用 `nft -c -f` 检查，检查失败时返回非零退出码。它不加载规则，也不刷新动态来源 DDNS 缓存。请检查预览里的来源和目标是否符合预期，语法检查通过不代表公网连通。
+
+`--output-script` 只能配合 `--check-only` 使用，已有同名文件会被覆盖。省略它时预览保存在系统临时目录。
+
 ## 关键安全设计
 
 - 只管理 `self-nat` / `self-filter` 表，不 `flush ruleset`，不动用户其它 nftables table。
 - safe apply：生成规则 → `nft -c` 检查 → 备份当前 ruleset → `nft -f` 应用 → 失败回滚本项目 managed tables。
-- 配置写入走 `safe_write_config`：备份 → 临时文件 + fsync → rename 原子替换 → audit；任一步失败都保留旧文件。
+- 配置写入走 `safe_write_config`，先备份，再通过临时文件、fsync 和 rename 原子替换并记录 audit。删除规则前也会备份，可从菜单 11 恢复整份配置。备份或替换失败时保留旧配置。
 - audit log 记录配置修改与自动行为；`bot_token` / `chat_id` 等敏感字段脱敏。
 - `global.enabled=false` 只停用本项目转发规则，不影响 SSH，不影响系统其它 nft table。
 - 启动时若检测到 `filter FORWARD` 默认 policy 可能影响转发（如 Docker v28），只 WARN 提示，不自动修改非 `self-*` 表。
@@ -135,13 +163,30 @@ entries = []
 
 - `access_control`：来源 IP/CIDR 白名单或黑名单，只作用于本项目转发端口，不影响 SSH。
 - `dynamic_whitelist`：定期解析自有 DDNS 域名，把结果并入来源白名单，仅在 `whitelist` 模式参与放行；DNS 失败可用 last-good 来源 IP 兜底。可选 `/24` 扩展（`cidr_expand_ipv4`，默认 `/32`，切换需二次确认）。
-- `dynamic_whitelist.file_sources`：读取本机文件中的来源 IP/CIDR，并入来源白名单；适合接入 `nft-auth-whitelist` 在 receive 端生成的 `/var/lib/nft-auth-whitelist/allow.txt`。只作用于本项目管理的转发端口，不保护本机 SSH 或其它本机监听端口。缺失的 allow.txt 按空贡献处理；已有文件不可读或内容无效会阻止刷新/应用。
+- `dynamic_whitelist.file_sources` 读取本机 IP/CIDR 文件，只对本项目的转发端口提供白名单来源。
 - `geoip`：可选，仅 IPv4。限制转发端口 / SSH 只允许中国大陆 IPv4（+可选 LAN）。SSH 限制有锁死风险，开启前务必确认。
 - `egress_control`：限制本机只能转发到 `allowed_target_cidrs`，防止被当成开放代理。
 
-`access_control`、`dynamic_whitelist`、`geoip` 是来源限制，按 AND 叠加（黑名单优先拒绝，白名单精确放行，GeoIP 地区放行）；`egress_control` 是目标限制，独立判断。
+`whitelist` 模式会合并静态条目、动态 DDNS 和启用的文件来源。来源控制与转发 GeoIP 按 AND 叠加，黑名单优先拒绝，白名单精确放行，GeoIP 地区放行。`egress_control` 是目标限制，独立判断。
 
 GeoIP 默认通过 `cn4_url` 拉取 `cn4.nft` 作为中国大陆 IPv4 set。`cn4_url` 默认值只是一个参考数据源，中国大陆 IP 数据可能存在误差，使用前请自行确认；如需更严格来源，可替换为 APNIC、clang.cn、纯真、ipip.net 或其他你信任的数据源。
+
+### 文件白名单
+
+在现有配置中合并以下字段。若已存在同名 TOML 表，请在原表内修改，保留其他条目。
+
+```toml
+[access_control]
+mode = "whitelist"
+
+[dynamic_whitelist]
+enabled = true
+file_sources = ["/var/lib/nft-auth-whitelist/allow.txt"]
+```
+
+每行一个 IP 或 CIDR，忽略空行和以 `#` 开头的整行注释。多个文件的重复条目只计一次。文件缺失或为空时，该文件不提供来源，其他有效来源仍可生效。白名单合并后为空时不会生成对应的 DNAT 转发规则。
+
+启用动态白名单后，不可读的已有文件或非法条目会阻止本轮刷新，保留此前已应用的规则。文件校验先于来源模式判断，即使关闭 `access_control` 也要修正无效文件或移除对应路径。
 
 ### last-good / Stats / quota / audit
 
@@ -162,11 +207,12 @@ GeoIP 默认通过 `cn4_url` 拉取 `cn4.nft` 作为中国大陆 IPv4 set。`cn4
 ```text
 1) 查看当前转发规则        2) 添加单端口转发       3) 添加端口段转发
 4) 编辑现有转发规则        5) 删除转发规则         6) 启用 / 禁用规则
-7) 查看当前 nft 规则       8) 查看 Stats 流量统计   9) 手动刷新 DDNS
+7) 查看当前 nft 规则       8) 查看 Stats 流量统计   9) DDNS 状态与手动刷新
 10) 备份当前配置           11) 从备份恢复配置       12) 白名单 / 黑名单管理
 13) GeoIP / CN IP 限制     14) 出口目标限制         15) 最近来源 IP 观察
 16) BBR / Telegram 状态    17) 测试转发规则连通性    18) 一键更新本项目
 19) 卸载 / 清理本项目      20) 高级网络设置          21) 查看审计日志
+22) 搜索 / 复制转发规则     23) 批量启用 / 禁用转发规则
 0) 退出
 ```
 
@@ -178,24 +224,24 @@ GeoIP 默认通过 `cn4_url` 拉取 `cn4.nft` 作为中国大陆 IPv4 set。`cn4
 - **nft 规则未找到**：`nft list table ip self-nat`；常见原因是服务未运行、规则尚未应用（等一个检测周期）、配置解析失败或 fake-ip 被拒。
 - **Stats 为 0**：首次采集建立 baseline；确认 `stats.enabled=true`、有流量经过、`traffic_mode` 符合口径。
 - **白名单导致不通**：`whitelist` 模式未命中来源不会匹配规则，检查 `access_control.entries`。
-- **nft-auth 白名单未生效**：确认 `[access_control] mode = "whitelist"`，`[dynamic_whitelist] enabled = true`，并且 `dynamic_whitelist.file_sources` 指向 receive 端写出的 `allow.txt`。文件为空或无有效条目时不会打开转发端口。
+- **文件白名单未生效**。先确认版本、`whitelist` 模式、动态白名单开关和文件路径。来源查询和空名单提示会读取当前文件。菜单反映配置，实际转发取决于最近一次成功应用的规则。用 `--check-only` 查看候选规则，再与当前 nft 规则对照。
 - **GLIBC_x.xx not found**：release 与系统 glibc 不兼容，升级 release 或 `bash install.sh --core-only --build-from-source`。
-- **release 下载失败**：`bash install.sh --core-only --use-release --version v0.8.10`，或回退源码编译。
+- **release 下载失败**。检查域名解析、网络和版本标签。无法直连 GitHub 时，可按下文使用本地发布包，先用随包提供的 `SHA256SUMS` 核对文件。
 
 ## 更多安装方式
 
 不自动进菜单 / 更新到指定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.8.10
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.8.10
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.0
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.0
 ```
 
 国内机器无法访问 GitHub 时，可先把 `install.sh` 和安装文件通过可信渠道上传，再选下面一种方式。本项目不内置第三方公共 GitHub proxy，也不关闭 TLS 校验。mirror / local 都是供应链敏感路径，安装前建议 `sha256sum` 校验来源。
 
 ```bash
 # 自建 mirror（按 MIRROR_BASE/VERSION/ASSET 存放 release asset）
-bash install.sh --core-only --use-release --version v0.8.10 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
+bash install.sh --core-only --use-release --version v0.9.0 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
 
 # 离线上传 binary
 bash install.sh --core-only --local-binary /root/nat
@@ -216,7 +262,8 @@ tmp="$(mktemp -d)" && cd "$tmp" && curl -fsSL https://github.com/misaka-cpu/nfta
 
 ## 版本摘要
 
-- **v0.8.10（当前稳定版）**：「测试转发规则连通性」增强为「测试连通性 + 本机侧规则诊断」，新增 SNAT 出口诊断（snat_ip default / 具体 IP、`snat to <ip>` 缺失 WARN、`route from snat_ip`、`curl --interface snat_ip`、目标 TCP/UDP），并明确本机侧诊断不替代公网外部入口测试。
+- **v0.9.0（当前稳定版）** 支持搜索和复制、批量启停、DDNS 解析状态、文件白名单和预览检查。添加规则可逐项重输，删除前自动备份。
+- **v0.8.10** 增强转发连通性测试和本机 SNAT 出口诊断。
 - **v0.8.9**：新增 per-rule `snat_ip` override，用于双出口转发。
 - 更早版本（v0.8.8 编辑规则、v0.8.6 全局开关、v0.8.0 dynamic_whitelist 等）见 [CHANGELOG.md](CHANGELOG.md)。
 

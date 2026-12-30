@@ -2,11 +2,11 @@
 //!
 //! 拆自 `nat-cli/src/menu.rs`（v0.6.1 维护性重构），行为未变。
 //!
-//! - `safe_write_config` / `safe_write_config_to`：备份（rule.delete 跳过）→ 临时文件 + fsync → rename → audit
+//! - `safe_write_config` / `safe_write_config_to`：备份→ 临时文件 + fsync → rename → audit
 //! - `save_toml_config` / `save_toml_config_from_string`：把 TomlConfig 序列化后走 safe_write
 //! - `backup_config_to` / `backup_config` / `backup_filename` / `list_config_backups`：备份相关
 //! - `sanitize_backup_reason`：把 reason 字符串约束到文件名安全字符集
-//! - `restore_config_interactive`：CLI 主菜单「10) 从备份恢复配置」
+//! - `restore_config_interactive`：CLI 主菜单「11) 从备份恢复配置」
 
 use chrono::Local;
 use nat_common::{
@@ -26,7 +26,7 @@ pub(crate) fn save_toml_config(
     path: &str,
     config: &TomlConfig,
     reason: &str,
-) -> Result<Option<PathBuf>, io::Error> {
+) -> Result<PathBuf, io::Error> {
     let content = config
         .to_toml_string()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -37,17 +37,17 @@ pub(crate) fn save_toml_config_from_string(
     path: &str,
     content: &str,
     reason: &str,
-) -> Result<Option<PathBuf>, io::Error> {
+) -> Result<PathBuf, io::Error> {
     safe_write_config(path, content, reason)
 }
 
-/// 安全写 TOML 配置：备份（rule.delete 跳过）→ tmp+fsync+rename → audit。
+/// 安全写 TOML 配置：备份→ tmp+fsync+rename → audit。
 /// 备份目录使用 [`CONFIG_BACKUP_DIR`]；audit 从 `path` 解析 [`AuditConfig`]。
 pub(crate) fn safe_write_config(
     path: &str,
     content: &str,
     reason: &str,
-) -> Result<Option<PathBuf>, io::Error> {
+) -> Result<PathBuf, io::Error> {
     let audit_cfg = audit_config_from(path);
     safe_write_config_to(
         Path::new(CONFIG_BACKUP_DIR),
@@ -60,11 +60,10 @@ pub(crate) fn safe_write_config(
 
 /// 可注入备份目录与 audit 配置的 safe_write 内核；测试与 quota 自动禁用复用。
 ///
-/// - `reason == "rule.delete"` → 跳过备份，但仍原子写入并写 `backup_skipped=true` audit。
-/// - 其它 reason 备份失败 → 返回 Err，不覆盖旧文件，写 `config.write.fail` audit。
+/// - 备份失败 → 返回 Err，不覆盖旧文件，写 `config.write.fail` audit。
 /// - 临时文件写入或 rename 失败 → 返回 Err，旧文件保持不变，写 `config.write.fail` audit。
 ///   - rename 失败时 [`atomic::write_atomic`] 会清理 .tmp。
-/// - 成功 → 写 `config.write.success` audit，返回备份路径；跳过备份时返回 `None`。
+/// - 成功 → 写 `config.write.success` audit，返回备份路径。
 ///
 /// audit detail 不包含 TOML 内容本身、不包含 bot_token；只包含 reason / path / backup / error。
 pub(crate) fn safe_write_config_to(
@@ -73,68 +72,32 @@ pub(crate) fn safe_write_config_to(
     path: &str,
     content: &str,
     reason: &str,
-) -> Result<Option<PathBuf>, io::Error> {
-    let backup_path = if skips_config_backup(reason) {
-        None
-    } else {
-        match backup_config_to(backup_dir, path, reason) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                audit::log_event(
-                    audit_cfg,
-                    "config.write.fail",
-                    AuditResult::Fail,
-                    json!({
-                        "reason": reason,
-                        "path": path,
-                        "stage": "backup",
-                        "error": e.to_string(),
-                    }),
-                );
-                return Err(e);
-            }
-        }
-    };
+) -> Result<PathBuf, io::Error> {
+    let backup_path = backup_config_to(backup_dir, path, reason).inspect_err(|e| {
+        audit::log_event(
+            audit_cfg,
+            "config.write.fail",
+            AuditResult::Fail,
+            json!({"reason":reason,"path":path,"stage":"backup","error":e.to_string()}),
+        );
+    })?;
+    let mut detail = json!({
+        "reason": reason,
+        "path": path,
+        "backup": backup_path.display().to_string(),
+    });
     if let Err(e) = atomic::write_atomic(path, content) {
-        let mut detail = json!({
-            "reason": reason,
-            "path": path,
-            "stage": "write_or_rename",
-            "error": e.to_string(),
-        });
-        if let Some(backup_path) = &backup_path {
-            detail["backup"] = json!(backup_path.display().to_string());
-        } else if skips_config_backup(reason) {
-            detail["backup_skipped"] = json!(true);
-            detail["backup_skip_reason"] = json!(reason);
-        }
+        detail["stage"] = json!("write_or_rename");
+        detail["error"] = json!(e.to_string());
         audit::log_event(audit_cfg, "config.write.fail", AuditResult::Fail, detail);
         return Err(e);
     }
-    let detail = if let Some(backup_path) = &backup_path {
-        json!({
-            "reason": reason,
-            "path": path,
-            "backup": backup_path.display().to_string(),
-        })
-    } else {
-        json!({
-            "reason": reason,
-            "path": path,
-            "backup_skipped": true,
-            "backup_skip_reason": reason,
-        })
-    };
     audit::log_event(audit_cfg, "config.write.success", AuditResult::Ok, detail);
     Ok(backup_path)
 }
 
-fn skips_config_backup(reason: &str) -> bool {
-    reason == "rule.delete"
-}
-
 /// `backup_config_to`：按 reason 命名备份并设 0600 权限。
-/// 备份文件名形如 `nat.toml.<reason>-YYYYmmdd-HHMMSS.bak`，与 `quota.backup.create` 的命名风格一致。
+/// 备份文件名形如 `nat.toml.<reason>-YYYYmmdd-HHMMSS-ns.bak`，与 `quota.backup.create` 的命名风格一致。
 pub(crate) fn backup_config_to(
     backup_dir: &Path,
     source_path: &str,
@@ -149,13 +112,20 @@ pub(crate) fn backup_config_to(
     let safe_reason = sanitize_backup_reason(reason);
     let backup_path = backup_dir.join(format!(
         "{stem}.{safe_reason}-{}.bak",
-        Local::now().format("%Y%m%d-%H%M%S")
+        Local::now().format("%Y%m%d-%H%M%S-%9f")
     ));
-    fs::copy(source, &backup_path)?;
+    let mut original = fs::File::open(source)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut backup = options.open(&backup_path)?;
+    if let Err(e) = io::copy(&mut original, &mut backup).and_then(|_| backup.sync_all()) {
+        let _ = fs::remove_file(&backup_path);
+        return Err(e);
     }
     Ok(backup_path)
 }

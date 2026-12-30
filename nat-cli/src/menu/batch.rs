@@ -1,0 +1,252 @@
+use super::*;
+use std::collections::BTreeSet;
+
+fn parse_selection(input: &str, count: usize) -> io::Result<BTreeSet<usize>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("请输入 1 到 {count} 之间的编号或升序范围，例如 1,3-5"),
+        )
+    };
+    let mut selected = BTreeSet::new();
+    for item in input.split([',', '，']) {
+        let (start, end) = item.split_once('-').unwrap_or((item, item));
+        let first = start.trim().parse::<usize>().map_err(|_| invalid())?;
+        let last = end.trim().parse::<usize>().map_err(|_| invalid())?;
+        if first == 0 || first > last || last > count {
+            return Err(invalid());
+        }
+        selected.extend(first - 1..last);
+    }
+    Ok(selected)
+}
+
+pub(super) fn interactive(path: &str) -> io::Result<()> {
+    let config = load_toml_config(path)?;
+    let mut has_rules = false;
+    for (i, rule) in config.rules.iter().enumerate() {
+        if editable_sport(rule).is_some() {
+            has_rules = true;
+            println!("{}) [{}] {}", i + 1, rule_status(rule), format_rule(rule));
+        }
+    }
+    if !has_rules {
+        println!("当前没有可启停的转发规则。");
+        return wait_enter_to_return();
+    }
+    let selected = loop {
+        let input = prompt("规则编号（例如 1,3-5，0 返回）: ")?;
+        if input.is_empty() || input == "0" {
+            return Ok(());
+        }
+        match parse_selection(&input, config.rules.len()) {
+            Ok(indices) => break indices,
+            Err(e) => println!("{e}"),
+        }
+    };
+    let enabled = match prompt("1) 批量启用  2) 批量禁用  0) 返回: ")?.as_str() {
+        "1" => true,
+        "2" => false,
+        "0" | "" => return Ok(()),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效操作")),
+    };
+    toggle(path, config, selected, enabled, true)
+}
+
+// 只修改内存中的候选配置。全部设置后再检查，才能发现同批启用的规则相互冲突。
+fn prepare(
+    config: &mut TomlConfig,
+    mut selected: BTreeSet<usize>,
+    enabled: bool,
+) -> io::Result<BTreeSet<usize>> {
+    for &i in &selected {
+        if config.rules.get(i).and_then(editable_sport).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("编号 {} 不是可启停的转发规则", i + 1),
+            ));
+        }
+    }
+    selected.retain(|&i| config.rules[i].enabled() != enabled);
+    for &i in &selected {
+        config.rules[i].set_enabled(enabled);
+    }
+    if enabled {
+        for &i in &selected {
+            validate_rule_edit_conflicts(config, i, &config.rules[i]).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("规则 {} 与其他规则冲突，未保存。\n{e}", i + 1),
+                )
+            })?;
+        }
+    }
+    Ok(selected)
+}
+
+pub(super) fn toggle(
+    path: &str,
+    mut config: TomlConfig,
+    selected: BTreeSet<usize>,
+    enabled: bool,
+    batch: bool,
+) -> io::Result<()> {
+    let changed = prepare(&mut config, selected, enabled)?;
+    let Some(&first) = changed.first() else {
+        println!("所选规则已是目标状态，未修改配置。");
+        return wait_enter_to_return();
+    };
+    let action = if enabled { "启用" } else { "禁用" };
+    if batch {
+        println!("将{action}以下 {} 条规则：", changed.len());
+        for &i in &changed {
+            println!("{}) {}", i + 1, format_rule(&config.rules[i]));
+        }
+        if !confirm("确认批量修改？[y/N] ")? {
+            println!("已取消批量修改。");
+            return wait_enter_to_return();
+        }
+    }
+    let reason = if batch {
+        "rule.batch.toggle"
+    } else {
+        "rule.toggle"
+    };
+    save_toml_config(path, &config, reason)?;
+    if enabled && changed.iter().any(|&i| config.rules[i].quota_enabled()) {
+        reset_quota_notifications(&config, &changed);
+    }
+    if batch {
+        audit_cli(
+            path,
+            reason,
+            AuditResult::Ok,
+            json!({"indices":changed, "enabled": enabled}),
+        );
+        println!("已批量{action} {} 条规则。", changed.len());
+    } else {
+        audit_cli(
+            path,
+            if enabled {
+                "rule.enable"
+            } else {
+                "rule.disable"
+            },
+            AuditResult::Ok,
+            json!({"index":first}),
+        );
+        println!("规则已{action}。");
+    }
+    print_config_saved_hint(path, reason);
+    wait_enter_to_return()
+}
+
+fn reset_quota_notifications(config: &TomlConfig, changed: &BTreeSet<usize>) {
+    let stats = traffic_stats::load_state(&config.stats.data_file);
+    let mut state = quota::QuotaState::load(&config.quota.state_file);
+    for usage in quota::compute_usages(&config.rules, &stats, chrono::Utc::now()) {
+        if !changed.contains(&usage.original_index) {
+            continue;
+        }
+        if usage.exceeded() {
+            println!(
+                "规则 {} 当前周期已用流量仍超过配额（{} >= {}），重新启用后可能再次自动禁用。",
+                usage.original_index + 1,
+                quota::format_bytes(usage.used_bytes),
+                quota::format_bytes(usage.limit_bytes)
+            );
+        }
+        state.clear_for_rule(&usage.rule_id);
+    }
+    if let Err(e) = state.save(&config.quota.state_file) {
+        warn!(
+            "重置 quota 通知去重状态失败 ({}): {e}",
+            config.quota.state_file
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_selection_is_bounded_deduplicated_and_one_based() -> io::Result<()> {
+        assert_eq!(
+            parse_selection(" 4， 2-4,1, 3 ", 4)?,
+            BTreeSet::from([0, 1, 2, 3])
+        );
+        for input in [
+            "",
+            "0",
+            "1,0",
+            "1,,2",
+            "3-1",
+            "1-5",
+            "1-18446744073709551615",
+            "-1",
+            "1-2-3",
+        ] {
+            assert!(parse_selection(input, 4).is_err(), "{input}");
+        }
+        Ok(())
+    }
+
+    fn sample() -> io::Result<TomlConfig> {
+        TomlConfig::from_toml_str(
+            r#"
+[[rules]]
+type="single"
+sport=8000
+dport=443
+domain="first.example.com"
+enabled=false
+[[rules]]
+type="range"
+port_start=7999
+port_end=8001
+domain="second.example.com"
+enabled=false
+[[rules]]
+type="single"
+sport=8100
+dport=80
+domain="third.example.com"
+enabled=true
+[[rules]]
+type="drop"
+src_port=53
+"#,
+        )
+        .map_err(io::Error::other)
+    }
+
+    #[test]
+    fn batch_enable_rejects_internal_and_existing_conflicts() -> io::Result<()> {
+        let mut cfg = sample()?;
+        assert!(prepare(&mut cfg, BTreeSet::from([0, 1]), true).is_err());
+        let mut cfg = sample()?;
+        cfg.rules[1].set_enabled(true);
+        assert!(prepare(&mut cfg, BTreeSet::from([0]), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_skips_unchanged_rules_and_rejects_drop() -> io::Result<()> {
+        let mut cfg = sample()?;
+        assert!(prepare(&mut cfg, BTreeSet::from([2, 3]), false).is_err());
+        assert!(cfg.rules[2].enabled());
+        assert_eq!(
+            prepare(&mut cfg, BTreeSet::from([0, 2]), true)?,
+            BTreeSet::from([0])
+        );
+        assert!(!cfg.rules[1].enabled());
+        assert!(prepare(&mut cfg, BTreeSet::from([0, 2]), true)?.is_empty());
+        assert_eq!(
+            prepare(&mut cfg, BTreeSet::from([0, 2]), false)?,
+            BTreeSet::from([0, 2])
+        );
+        assert!(!cfg.rules[0].enabled() && !cfg.rules[2].enabled());
+        Ok(())
+    }
+}
