@@ -18,6 +18,8 @@ pub(crate) const RETRY: Duration = Duration::minutes(5);
 struct Incident {
     failures: u8,
     reported: bool,
+    #[serde(default)]
+    recipient: Option<u64>,
     retry_at: Option<DateTime<Utc>>,
 }
 
@@ -61,12 +63,10 @@ pub(crate) fn configured(config: &TelegramConfig) -> bool {
 }
 
 pub(crate) fn targets(file: &str, config: &TelegramConfig, events: &[Target], complete: bool) {
-    if !configured(config) {
-        return;
-    }
     process(
         file,
         "目标 DDNS",
+        configured(config).then_some(config.chat_id.as_str()),
         events.iter().filter_map(target),
         complete,
         Utc::now(),
@@ -74,9 +74,19 @@ pub(crate) fn targets(file: &str, config: &TelegramConfig, events: &[Target], co
     );
 }
 
+// 保留完整域名和 IP，避免超长来源名称让单条通知永远超出分批预算。
+pub(crate) fn source_label(name: &str) -> String {
+    if name.len() > 256 {
+        format!("{name:.240}…{:016x}", nat_common::stable_script_hash(name))
+    } else {
+        name.to_owned()
+    }
+}
+
 // 恢复消息包含解析结果和生效来源，调用方不再为同一来源单发地址变更消息。
 pub(crate) fn sources(
     file: &str,
+    chat_id: Option<&str>,
     events: &[Source],
     send: impl FnOnce(&str) -> Result<(), String>,
 ) -> BTreeSet<String> {
@@ -116,11 +126,19 @@ pub(crate) fn sources(
         };
         Some(Observation {
             key: source_key(name, domain),
-            domain: format!("{name} ({domain})"),
+            domain: format!("{} ({})", source_label(name), domain.trim()),
             result,
         })
     });
-    process(file, "动态白名单", observations, true, Utc::now(), send)
+    process(
+        file,
+        "动态白名单",
+        chat_id,
+        observations,
+        true,
+        Utc::now(),
+        send,
+    )
 }
 
 fn save(path: &str, state: &State) -> io::Result<()> {
@@ -149,14 +167,20 @@ fn locked_state(path: &str) -> io::Result<(fs::File, State)> {
 fn process(
     file: &str,
     kind: &str,
+    chat_id: Option<&str>,
     observations: impl Iterator<Item = Observation>,
     complete: bool,
     now: DateTime<Utc>,
     send: impl FnOnce(&str) -> Result<(), String>,
 ) -> BTreeSet<String> {
     let path = format!("{file}.alerts.json");
+    let recipient = chat_id.map(nat_common::stable_script_hash);
+    let has_state = std::path::Path::new(&path).exists();
+    if recipient.is_none() && !has_state {
+        return BTreeSet::new();
+    }
     let observations: Vec<_> = observations.collect();
-    if observations.iter().all(|obs| obs.result.is_ok()) && !std::path::Path::new(&path).exists() {
+    if !has_state && observations.iter().all(|obs| obs.result.is_ok()) {
         return BTreeSet::new();
     }
     let (_lock, mut state) = match locked_state(&path) {
@@ -182,7 +206,19 @@ fn process(
         if !seen.insert(key.clone()) {
             continue;
         }
+        // 静默期间的成功仍会结束故障，持续故障则保留已经送达的记录。
+        if recipient.is_none() {
+            if result.is_ok() {
+                state.remove(&key);
+            }
+            continue;
+        }
         let incident = state.entry(key.clone()).or_default();
+        // 旧记录首次沿用当前聊天。切换收件人后重新计数，避免只发送恢复。
+        if incident.recipient.is_some() && incident.recipient != recipient {
+            *incident = Incident::default();
+        }
+        incident.recipient = recipient;
         if result.is_ok() {
             if !incident.reported {
                 state.remove(&key);
@@ -317,6 +353,7 @@ mod tests {
             process(
                 &file,
                 "目标 DDNS",
+                Some("42"),
                 events.iter().filter_map(target),
                 true,
                 Utc::now(),
@@ -344,11 +381,19 @@ mod tests {
                 domain: format!("domain-{i}.example.com"),
                 result: Err("无可用回退 IP"),
             });
-            process(&file, "目标 DDNS", observations, true, Utc::now(), |msg| {
-                assert!(msg.len() <= 4096);
-                delivered.push(msg.to_owned());
-                Ok(())
-            });
+            process(
+                &file,
+                "目标 DDNS",
+                Some("42"),
+                observations,
+                true,
+                Utc::now(),
+                |msg| {
+                    assert!(msg.len() <= 4096);
+                    delivered.push(msg.to_owned());
+                    Ok(())
+                },
+            );
         }
         let all = delivered.join("\n");
         for i in 0..120 {
@@ -366,6 +411,7 @@ mod tests {
             process(
                 &file,
                 "目标 DDNS",
+                Some("42"),
                 target(&failure).into_iter(),
                 true,
                 Utc::now(),
@@ -380,6 +426,7 @@ mod tests {
         process(
             &file,
             "目标 DDNS",
+            Some("42"),
             std::iter::empty(),
             false,
             Utc::now(),
@@ -420,6 +467,27 @@ mod tests {
     }
 
     #[test]
+    fn dns_alerts_muted_target_success_ends_old_incident_silently() {
+        let file = state_file("muted");
+        let path = format!("{file}.alerts.json");
+        drop(locked_state(&path).unwrap());
+        fs::write(
+            &path,
+            r#"{"route":{"failures":3,"reported":true,"retry_at":null}}"#,
+        )
+        .unwrap();
+        targets(
+            &file,
+            &TelegramConfig::default(),
+            &[target_event("route", true)],
+            true,
+        );
+        let cleared = fs::read_to_string(path).unwrap();
+        cleanup(&file);
+        assert_eq!(cleared, "{}");
+    }
+
+    #[test]
     fn dns_alerts_retry_only_after_cooldown_and_confirmed_delivery() {
         let file = state_file("retry");
         let now = Utc::now();
@@ -440,6 +508,7 @@ mod tests {
             process(
                 &file,
                 "目标 DDNS",
+                Some("42"),
                 target(&event).into_iter(),
                 true,
                 now + Duration::seconds(sec),
@@ -475,6 +544,7 @@ mod tests {
             process(
                 &file,
                 "目标 DDNS",
+                Some("42"),
                 target(&target_event(key, success)).into_iter(),
                 true,
                 Utc::now(),

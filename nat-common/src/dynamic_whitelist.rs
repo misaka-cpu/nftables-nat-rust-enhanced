@@ -129,7 +129,9 @@ impl DynamicWhitelistState {
     ) -> Option<&DynamicWhitelistDomainState> {
         self.domains
             .iter()
-            .find(|state| state.name == name && state.domain == domain)
+            .filter(|state| state.name == name && state.domain == domain)
+            // v0.9.3 可能同时保存禁用项和启用项，优先读取实际解析过的那一条。
+            .max_by_key(|state| !state.current_ips.is_empty() || state.error.is_some())
     }
 
     pub fn find_domain_state_by_name(&self, name: &str) -> Option<&DynamicWhitelistDomainState> {
@@ -176,7 +178,13 @@ where
     let cidr_expand_ipv4 = config.cidr_expand_ipv4;
     let mut domains = Vec::new();
     let mut events = Vec::new();
+    // 兼容旧配置中重复的来源，同名同域只解析一次，任一启用即生效。
+    let mut seen = BTreeSet::new();
     for domain_config in &config.domains {
+        let key = (&domain_config.name, &domain_config.domain);
+        if !seen.insert(key) {
+            continue;
+        }
         let previous_domain =
             previous.find_domain_state(&domain_config.name, &domain_config.domain);
         if previous_domain.is_none()
@@ -189,7 +197,12 @@ where
                 new_domain: domain_config.domain.clone(),
             });
         }
-        if !domain_config.enabled {
+        if !domain_config.enabled
+            && !config
+                .domains
+                .iter()
+                .any(|d| d.enabled && (&d.name, &d.domain) == key)
+        {
             domains.push(disabled_domain_state(
                 config,
                 domain_config,
@@ -469,10 +482,11 @@ pub fn stale_count_for_config(
     if !config.enabled {
         return 0;
     }
+    let mut seen = BTreeSet::new();
     config
         .domains
         .iter()
-        .filter(|domain| domain.enabled)
+        .filter(|domain| domain.enabled && seen.insert((&domain.name, &domain.domain)))
         .filter(|domain| {
             state
                 .find_domain_state(&domain.name, &domain.domain)
@@ -583,6 +597,57 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn duplicate_sources_prefer_enabled_and_resolve_once() {
+        let mut config = config_with_domain();
+        let mut disabled = config.domains[0].clone();
+        disabled.enabled = false;
+        let ip = "203.0.113.33";
+        let mut previous = refresh_state_with_resolver(
+            &config,
+            &DynamicWhitelistState::default(),
+            |_| Ok(vec![ip.parse().unwrap()]),
+            Utc::now(),
+        )
+        .state;
+        // 旧版按配置顺序保存状态，首个禁用项的空记录不能遮住有效结果。
+        previous
+            .domains
+            .insert(0, disabled_domain_state(&config, &disabled, None));
+        config.domains.push(config.domains[0].clone());
+        config.domains.insert(0, disabled);
+        assert_eq!(current_ips_for_config(&config, &previous), [ip]);
+        let result = refresh_state_with_resolver(
+            &config,
+            &previous,
+            |_| Ok(vec![ip.parse().unwrap()]),
+            Utc::now(),
+        );
+        assert_eq!(result.state.domains.len(), 1);
+        assert!(matches!(
+            result.events.as_slice(),
+            [DynamicWhitelistEvent::ResolveSuccess { changed: false, .. }]
+        ));
+        assert_eq!(current_ips_for_config(&config, &result.state), [ip]);
+        let outage = refresh_state_with_resolver(
+            &config,
+            &result.state,
+            |_| Err("offline".into()),
+            Utc::now(),
+        );
+        assert_eq!(stale_count_for_config(&config, &outage.state), 1);
+        for entry in &mut config.domains {
+            entry.enabled = false;
+        }
+        let off = refresh_state_with_resolver(
+            &config,
+            &result.state,
+            |_| panic!("disabled domain"),
+            Utc::now(),
+        );
+        assert!(off.state.domains[0].current_ips.is_empty());
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {

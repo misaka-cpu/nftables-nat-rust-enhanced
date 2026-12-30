@@ -296,9 +296,16 @@ fn is_menu_refresh_command(value: &str) -> bool {
     )
 }
 
+fn config_changed() -> io::Error {
+    io::Error::other("配置已被其他操作修改，本次未保存。请重新进入菜单后再试。")
+}
+
 fn load_toml_config(path: &str) -> Result<TomlConfig, io::Error> {
     let content = fs::read_to_string(path)?;
-    TomlConfig::from_toml_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let mut config = TomlConfig::from_toml_str(&content)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    config.source_revision = nat_common::stable_script_hash(&content);
+    Ok(config)
 }
 
 /// 从配置路径加载 AuditConfig；解析失败时回退到默认值（保证 audit 永不阻塞主流程）

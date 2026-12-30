@@ -36,8 +36,7 @@ pub(super) fn add_single_interactive(path: &str) -> io::Result<MenuOutcome> {
     let Some(protocol) = prompt_field("协议 tcp/udp/all [tcp]: ", parse_protocol)? else {
         return Ok(MenuOutcome::Cancelled);
     };
-    let Some(ip_version) = prompt_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?
-    else {
+    let Some(ip_version) = prompt_target_ip_version(&domain)? else {
         return Ok(MenuOutcome::Cancelled);
     };
     let Some(extras) = prompt_new_rule_extras(ip_version, prompt)? else {
@@ -120,8 +119,7 @@ pub(super) fn add_range_interactive(path: &str) -> io::Result<MenuOutcome> {
     let Some(protocol) = prompt_field("协议 tcp/udp/all [tcp]: ", parse_protocol)? else {
         return Ok(MenuOutcome::Cancelled);
     };
-    let Some(ip_version) = prompt_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?
-    else {
+    let Some(ip_version) = prompt_target_ip_version(&domain)? else {
         return Ok(MenuOutcome::Cancelled);
     };
     let Some(extras) = prompt_new_rule_extras(ip_version, prompt)? else {
@@ -218,13 +216,21 @@ pub(super) fn confirm_port_conflict_override_interactive(
             warning: Some(warning),
         }),
         PortConflictCheck::Conflicts(conflicts) => {
-            for line in port_conflict_warning_lines(port_start, port_end, &conflicts) {
-                println!("{line}");
-            }
-            let confirm = prompt("是否仍继续？[y/N] ")?;
-            Ok(port_conflict_action_from_answer(conflicts, &confirm))
+            confirm_listener_override(port_start, port_end, conflicts)
         }
     }
+}
+
+pub(super) fn confirm_listener_override(
+    port_start: u16,
+    port_end: u16,
+    conflicts: Vec<PortConflict>,
+) -> io::Result<PortConflictAction> {
+    for line in port_conflict_warning_lines(port_start, port_end, &conflicts) {
+        println!("{line}");
+    }
+    let answer = prompt("是否仍继续？[y/N] ")?;
+    Ok(port_conflict_action_from_answer(conflicts, &answer))
 }
 
 pub(crate) fn check_listening_port_conflicts(port_start: u16, port_end: u16) -> PortConflictCheck {
@@ -260,17 +266,17 @@ where
         Ok(output) => {
             let stderr = output.stderr.trim();
             let reason = if stderr.is_empty() {
-                "入口端口占用检测失败：ss 返回非零状态；将继续添加。".to_string()
+                "入口端口占用检测失败：ss 返回非零状态；将继续操作。".to_string()
             } else {
-                format!("入口端口占用检测失败：{stderr}；将继续添加。")
+                format!("入口端口占用检测失败：{stderr}；将继续操作。")
             };
             PortConflictCheck::Unavailable(reason)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => PortConflictCheck::Unavailable(
-            "无法检测入口端口占用：未找到 ss 命令；将继续添加，不会自动安装 iproute2。".to_string(),
+            "无法检测入口端口占用：未找到 ss 命令；将继续操作，不会自动安装 iproute2。".to_string(),
         ),
         Err(e) => {
-            PortConflictCheck::Unavailable(format!("入口端口占用检测失败：{e}；将继续添加。"))
+            PortConflictCheck::Unavailable(format!("入口端口占用检测失败：{e}；将继续操作。"))
         }
     }
 }
@@ -364,7 +370,7 @@ pub(crate) fn port_conflict_warning_lines(
             conflicts.len() - 10
         ));
     }
-    lines.push("继续添加可能导致转发不可用。".to_string());
+    lines.push("继续操作可能导致转发不可用。".to_string());
     lines
 }
 
@@ -684,10 +690,10 @@ pub(super) fn prompt_rule_edit_patch(rule: &NftCell) -> Result<Option<RuleEditPa
     let snapshot = rule_edit_snapshot(rule);
     println!("当前目标地址：{}", snapshot.target);
     match rule {
-        NftCell::Single { .. } | NftCell::Range { .. } => {
+        NftCell::Single { ip_version, .. } | NftCell::Range { ip_version, .. } => {
             match prompt_rule_edit_yes_no("是否修改？[y/N] ")? {
                 Some(true) => {
-                    let Some(target) = prompt_new_target()? else {
+                    let Some(target) = prompt_new_target(*ip_version)? else {
                         return Ok(None);
                     };
                     patch.target = Some(target);
@@ -856,16 +862,24 @@ fn prompt_new_sport(rule: &NftCell) -> Result<Option<PortRangeSpec>, io::Error> 
     }
 }
 
-fn prompt_new_target() -> Result<Option<String>, io::Error> {
-    loop {
-        let Some(raw) = prompt_rule_edit_line("新的目标地址 target IP/domain: ")? else {
-            return Ok(None);
-        };
-        match validate_target_address(&raw) {
-            Ok(target) => return Ok(Some(target)),
-            Err(e) => println!("输入无效：{e}"),
-        }
-    }
+fn prompt_new_target(version: IpVersion) -> io::Result<Option<String>> {
+    prompt_field("新的目标地址 target IP/domain: ", |raw| {
+        let target = validate_target_address(raw)?;
+        version
+            .validate_target(&target)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(target)
+    })
+}
+
+fn prompt_target_ip_version(target: &str) -> io::Result<Option<IpVersion>> {
+    prompt_field("IP 版本 ipv4/ipv6/all [ipv4]: ", |raw| {
+        let version = parse_ip_version(raw)?;
+        version
+            .validate_target(target)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(version)
+    })
 }
 
 fn prompt_new_port(label: &str) -> Result<Option<u16>, io::Error> {
@@ -1116,6 +1130,7 @@ pub(crate) fn build_edited_rule(
         }
     }
     edited.validate()?;
+    edited.validate_target_ip_version()?;
     Ok(edited)
 }
 
@@ -1402,7 +1417,7 @@ pub(crate) fn find_rule_edit_conflicts(
 
 pub(crate) fn format_rule_edit_conflict_lines(conflicts: &[RuleEditConflict]) -> Vec<String> {
     let mut lines = Vec::new();
-    lines.push("编辑后的入口端口 / 协议 / IP 版本与已有规则冲突：".to_string());
+    lines.push("入口端口 / 协议 / IP 版本与已有规则冲突：".to_string());
     for conflict in conflicts {
         lines.push(format!(
             "- 已有规则 {}: sport={} protocol={} ip_version={} 与新规则 sport={} protocol={} ip_version={} 重叠",
@@ -1415,7 +1430,7 @@ pub(crate) fn format_rule_edit_conflict_lines(conflicts: &[RuleEditConflict]) ->
             conflict.edited_ip_version
         ));
     }
-    lines.push("请改用其它入口端口 / 端口段或协议；本次编辑不会保存。".to_string());
+    lines.push("本次未保存，请改用其它入口端口、端口段或协议。".to_string());
     lines
 }
 
@@ -1696,6 +1711,14 @@ fn prune_last_good_cache_for_config(
     Ok(Some(result))
 }
 
+fn append_new_rule(config: &mut TomlConfig, rule: NftCell) -> Result<(), String> {
+    rule.validate()?;
+    rule.validate_target_ip_version()?;
+    validate_rule_edit_conflicts(config, config.rules.len(), &rule)?;
+    config.rules.push(rule);
+    Ok(())
+}
+
 pub(crate) fn add_single_rule(
     config: &mut TomlConfig,
     sport: u16,
@@ -1719,9 +1742,7 @@ pub(crate) fn add_single_rule(
         quota_period: nat_common::QuotaPeriod::default(),
         quota_action: nat_common::QuotaAction::default(),
     };
-    rule.validate()?;
-    config.rules.push(rule);
-    Ok(())
+    append_new_rule(config, rule)
 }
 
 pub(crate) fn add_range_rule(
@@ -1747,9 +1768,7 @@ pub(crate) fn add_range_rule(
         quota_period: nat_common::QuotaPeriod::default(),
         quota_action: nat_common::QuotaAction::default(),
     };
-    rule.validate()?;
-    config.rules.push(rule);
-    Ok(())
+    append_new_rule(config, rule)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

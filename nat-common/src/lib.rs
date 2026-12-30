@@ -196,6 +196,17 @@ pub enum IpVersion {
     All, // 优先IPv4，如果IPv4不可用则使用IPv6
 }
 
+impl IpVersion {
+    pub fn validate_target(self, target: &str) -> Result<(), String> {
+        match (target.trim().parse::<IpAddr>(), self) {
+            (Ok(IpAddr::V4(_)), Self::V6) | (Ok(IpAddr::V6(_)), Self::V4) => {
+                Err(format!("目标地址 {target} 与 IP 版本 {self} 不匹配"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Display for IpVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -370,6 +381,9 @@ impl<'de> Deserialize<'de> for Protocol {
 // TOML配置结构定义
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TomlConfig {
+    /// 交互编辑时读取的文件版本，仅用于保存前检查并发修改。
+    #[serde(skip)]
+    pub source_revision: u64,
     #[serde(default)]
     pub global: GlobalConfig,
     #[serde(default)]
@@ -552,7 +566,7 @@ impl Default for TelegramConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessControlConfig {
     #[serde(default)]
     pub mode: AccessControlMode,
@@ -1940,6 +1954,19 @@ impl TryFrom<&str> for NftCell {
 }
 
 impl NftCell {
+    /// 写入转发规则和预检时调用，保留旧配置的读取和修正入口。
+    pub fn validate_target_ip_version(&self) -> Result<(), String> {
+        match self {
+            Self::Single {
+                domain, ip_version, ..
+            }
+            | Self::Range {
+                domain, ip_version, ..
+            } => ip_version.validate_target(domain),
+            Self::Redirect { .. } | Self::Drop { .. } => Ok(()),
+        }
+    }
+
     /// 验证单个规则是否合法
     pub fn validate(&self) -> Result<(), String> {
         match self {
@@ -3128,6 +3155,32 @@ quota_action = "disable"
         let line = "INVALID,123,456";
         let result = NftCell::try_from(line);
         assert!(matches!(result, Err(ParseError::InvalidFormat(_))));
+    }
+
+    #[test]
+    fn target_family_check_accepts_domains_and_keeps_old_rules_editable() {
+        let old = TomlConfig::from_toml_str(
+            r#"[[rules]]
+type = "single"
+sport = 8000
+dport = 80
+domain = "2001:db8::1"
+ip_version = "ipv4"
+"#,
+        )
+        .unwrap();
+        assert!(old.rules[0].validate_target_ip_version().is_err());
+        for version in [IpVersion::V4, IpVersion::V6, IpVersion::All] {
+            assert!(version.validate_target("example.org").is_ok());
+            assert_eq!(
+                version.validate_target("192.0.2.2").is_ok(),
+                version != IpVersion::V6
+            );
+            assert_eq!(
+                version.validate_target("2001:db8::2").is_ok(),
+                version != IpVersion::V4
+            );
+        }
     }
 
     #[test]

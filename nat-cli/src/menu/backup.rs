@@ -3,7 +3,7 @@
 //! 拆自 `nat-cli/src/menu.rs`（v0.6.1 维护性重构），行为未变。
 //!
 //! - `safe_write_config` / `safe_write_config_to`：备份→ 临时文件 + fsync → rename → audit
-//! - `save_toml_config` / `save_toml_config_from_string`：把 TomlConfig 序列化后走 safe_write
+//! - `save_toml_config`：把 TomlConfig 序列化后走 safe_write
 //! - `backup_config_to` / `backup_config` / `backup_filename` / `list_config_backups`：备份相关
 //! - `sanitize_backup_reason`：把 reason 字符串约束到文件名安全字符集
 //! - `restore_config_interactive`：CLI 主菜单「11) 从备份恢复配置」
@@ -31,21 +31,14 @@ pub(crate) fn save_toml_config(
     let content = config
         .to_toml_string()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    safe_write_config(path, &content, reason)
-}
-
-pub(crate) fn save_toml_config_from_string(
-    path: &str,
-    content: &str,
-    reason: &str,
-) -> Result<PathBuf, io::Error> {
-    safe_write_config(path, content, reason)
+    safe_write_config(path, config.source_revision, &content, reason)
 }
 
 /// 安全写 TOML 配置：备份→ tmp+fsync+rename → audit。
 /// 备份目录使用 [`CONFIG_BACKUP_DIR`]；audit 从 `path` 解析 [`AuditConfig`]。
-pub(crate) fn safe_write_config(
+fn safe_write_config(
     path: &str,
+    expected_revision: u64,
     content: &str,
     reason: &str,
 ) -> Result<PathBuf, io::Error> {
@@ -54,6 +47,7 @@ pub(crate) fn safe_write_config(
         Path::new(CONFIG_BACKUP_DIR),
         &audit_cfg,
         path,
+        expected_revision,
         content,
         reason,
     )
@@ -71,9 +65,25 @@ pub(crate) fn safe_write_config_to(
     backup_dir: &Path,
     audit_cfg: &AuditConfig,
     path: &str,
+    expected_revision: u64,
     content: &str,
     reason: &str,
 ) -> Result<PathBuf, io::Error> {
+    // 独立锁不会随 TOML 原子替换而失效。仅锁住版本检查、备份和写入。
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{path}.lock"))?;
+    lock.lock()?;
+    if nat_common::stable_script_hash(&fs::read_to_string(path)?) != expected_revision {
+        audit::log_event(
+            audit_cfg,
+            "config.write.fail",
+            AuditResult::Fail,
+            json!({"reason":reason,"path":path,"stage":"conflict"}),
+        );
+        return Err(super::config_changed());
+    }
     let backup_path = backup_config_to(backup_dir, path, reason).inspect_err(|e| {
         audit::log_event(
             audit_cfg,
@@ -203,6 +213,7 @@ pub(crate) fn restore_config_interactive(path: &str) -> io::Result<MenuOutcome> 
         println!("没有找到配置备份");
         return Ok(MenuOutcome::Done);
     }
+    let revision = nat_common::stable_script_hash(&fs::read_to_string(path)?);
     for (index, backup) in backups.iter().enumerate() {
         println!("{}) {}", index + 1, backup.display());
     }
@@ -214,7 +225,7 @@ pub(crate) fn restore_config_interactive(path: &str) -> io::Result<MenuOutcome> 
         return Ok(MenuOutcome::Cancelled);
     }
     let restored_content = fs::read_to_string(&backups[index])?;
-    save_toml_config_from_string(path, &restored_content, "backup.restore")?;
+    safe_write_config(path, revision, &restored_content, "backup.restore")?;
     audit_cli(
         path,
         "backup.restore",

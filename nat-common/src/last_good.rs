@@ -329,6 +329,8 @@ pub enum ResolutionEvent {
 #[derive(Debug, Default)]
 pub struct ResolutionLog {
     inner: RefCell<Vec<ResolutionEvent>>,
+    // 仅用于两次目标解析之间的白名单刷新。None 表示上次没有可用地址。
+    previous: BTreeMap<String, Option<(String, ResolveSource)>>,
 }
 
 impl ResolutionLog {
@@ -342,6 +344,30 @@ impl ResolutionLog {
 
     pub fn drain(&self) -> Vec<ResolutionEvent> {
         std::mem::take(&mut *self.inner.borrow_mut())
+    }
+
+    pub fn drain_and_remember(&mut self) -> Vec<ResolutionEvent> {
+        let events = self.drain();
+        for event in &events {
+            let (key, address) = match event {
+                ResolutionEvent::LiveResolved { rule_key, ip, .. } => {
+                    (rule_key, Some((ip.clone(), ResolveSource::Live)))
+                }
+                ResolutionEvent::LastGoodUsed { rule_key, ip, .. } => {
+                    (rule_key, Some((ip.clone(), ResolveSource::LastGood)))
+                }
+                ResolutionEvent::ResolveFailedNoCache { rule_key, .. } => (rule_key, None),
+                ResolutionEvent::EgressSkipped { .. } => continue,
+            };
+            if let Some(key) = key {
+                self.previous.insert(key.clone(), address);
+            }
+        }
+        events
+    }
+
+    pub fn previous(&self, key: &str) -> Option<&Option<(String, ResolveSource)>> {
+        self.previous.get(key)
     }
 
     pub fn snapshot(&self) -> Vec<ResolutionEvent> {

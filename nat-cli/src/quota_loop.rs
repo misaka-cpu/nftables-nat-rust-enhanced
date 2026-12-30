@@ -101,6 +101,7 @@ pub(crate) fn run_quota_check_with(
             &backup_dir,
             audit_config,
             toml_path,
+            nat_common::stable_script_hash(&content),
             &toml_str,
             "quota.auto_disable",
         ) {

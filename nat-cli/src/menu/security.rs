@@ -3,7 +3,9 @@
 use chrono::Local;
 use nat_common::audit::{self, AuditResult};
 use nat_common::dynamic_whitelist::{self, DynamicWhitelistState};
-use nat_common::{AccessControlMode, AuditConfig, SnatConfig, SnatMode, TomlConfig, geoip};
+use nat_common::{
+    AccessControlConfig, AccessControlMode, AuditConfig, SnatConfig, SnatMode, TomlConfig, geoip,
+};
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -20,14 +22,23 @@ use super::{
     prompt_index, save_toml_config, wait_enter_to_return,
 };
 
-fn reload_with_access_draft(path: &str, draft: &TomlConfig) -> io::Result<TomlConfig> {
+fn reload_with_access_draft(
+    path: &str,
+    draft: &TomlConfig,
+    original: &AccessControlConfig,
+) -> io::Result<TomlConfig> {
     let mut saved = load_toml_config(path)?;
+    // 保留嵌套菜单的独立修改，但不能用旧草稿覆盖其他会话已保存的静态来源。
+    if saved.access_control != *original {
+        return Err(super::config_changed());
+    }
     saved.access_control = draft.access_control.clone();
     Ok(saved)
 }
 
 pub(super) fn access_control_menu(path: &str) -> Result<(), io::Error> {
     let mut config = load_toml_config(path)?;
+    let mut original = config.access_control.clone();
     loop {
         println!("====================================");
         println!("白名单 / 黑名单管理");
@@ -138,7 +149,7 @@ pub(super) fn access_control_menu(path: &str) -> Result<(), io::Error> {
             "8" => {
                 dynamic_whitelist_menu(path)?;
                 // 动态白名单单独保存，静态模式和条目仍是待保存的草稿。
-                config = reload_with_access_draft(path, &config)?;
+                config = reload_with_access_draft(path, &config, &original)?;
             }
             "9" => {
                 if query_source_ip_match_interactive(&config)? == MenuOutcome::Done {
@@ -146,7 +157,9 @@ pub(super) fn access_control_menu(path: &str) -> Result<(), io::Error> {
                 }
             }
             "10" => {
-                if detect_ssh_source_interactive(path, &mut config)? == MenuOutcome::Done {
+                if detect_ssh_source_interactive(path, &mut config, &mut original)?
+                    == MenuOutcome::Done
+                {
                     wait_enter_to_return()?;
                 }
             }
@@ -161,8 +174,9 @@ pub(super) fn access_control_menu(path: &str) -> Result<(), io::Error> {
                     .access_control
                     .validate()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                config = reload_with_access_draft(path, &config)?;
+                config = reload_with_access_draft(path, &config, &original)?;
                 save_toml_config(path, &config, "access_control.update")?;
+                original = config.access_control.clone();
                 audit_cli(
                     path,
                     "access_control.update",
@@ -780,6 +794,7 @@ pub(crate) enum SshSourceAddOutcome {
 fn detect_ssh_source_interactive(
     config_path: &str,
     draft: &mut TomlConfig,
+    original: &mut AccessControlConfig,
 ) -> io::Result<MenuOutcome> {
     let Some(detection) = detect_current_ssh_source() else {
         println!("未检测到 SSH 来源 IP。");
@@ -793,6 +808,9 @@ fn detect_ssh_source_interactive(
         return Ok(MenuOutcome::Done);
     }
     let mut config = load_toml_config(config_path)?;
+    if config.access_control != *original {
+        return Err(super::config_changed());
+    }
     match config.access_control.mode {
         AccessControlMode::Blacklist => {
             println!(
@@ -822,6 +840,7 @@ fn detect_ssh_source_interactive(
     {
         SshSourceAddOutcome::Added { cidr } => {
             save_toml_config(config_path, &config, "access_control.ssh_source.add")?;
+            *original = config.access_control;
             add_access_entry(draft, cidr.clone());
             audit_ssh_source_add(&audit_config_from(config_path), &detection, &cidr);
             println!("已加入静态 entries：{cidr}");

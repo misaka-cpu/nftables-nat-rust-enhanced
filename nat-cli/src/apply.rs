@@ -7,6 +7,7 @@ use chrono::Local;
 use log::{error, info};
 use std::fs;
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,8 +20,45 @@ pub(crate) const MANAGED_TABLES: [(&str, &str); 4] = [
     ("ip6", "self-filter"),
 ];
 
-pub(crate) fn apply_nft_script(script_path: &str) -> Result<(), io::Error> {
-    apply_nft_script_with("/usr/sbin/nft", Path::new(BACKUP_DIR), script_path)
+/// 串行化菜单 9 与服务的刷新。锁文件只保存最近一次成功应用的脚本摘要。
+pub(crate) struct RefreshLock<'a> {
+    file: fs::File,
+    script_path: &'a str,
+}
+
+impl<'a> RefreshLock<'a> {
+    pub(crate) fn acquire(script_path: &'a str) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(format!("{script_path}.lock"))?;
+        file.lock()?;
+        Ok(Self { file, script_path })
+    }
+
+    pub(crate) fn matches(&self, hash: Option<u64>) -> bool {
+        let mut bytes = [0; 8];
+        self.file.read_exact_at(&mut bytes, 0).is_ok() && hash == Some(u64::from_le_bytes(bytes))
+    }
+
+    pub(crate) fn apply(&self, script: &str, hash: u64) -> io::Result<()> {
+        self.apply_with(script, hash, "/usr/sbin/nft", Path::new(BACKUP_DIR))
+    }
+
+    pub(crate) fn apply_with(
+        &self,
+        script: &str,
+        hash: u64,
+        nft_bin: &str,
+        backup_dir: &Path,
+    ) -> io::Result<()> {
+        self.file.set_len(0)?;
+        fs::write(self.script_path, script)?;
+        apply_nft_script_with(nft_bin, backup_dir, self.script_path)?;
+        self.file.write_all_at(&hash.to_le_bytes(), 0)
+    }
 }
 
 pub(crate) fn apply_nft_script_with(

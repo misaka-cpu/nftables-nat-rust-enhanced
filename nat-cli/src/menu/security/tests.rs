@@ -25,7 +25,8 @@ fn access_draft_keeps_pending_entries_and_nested_dynamic_changes() {
         });
     std::fs::write(&path, saved.to_toml_string().unwrap()).unwrap();
 
-    let active = reload_with_access_draft(path.to_str().unwrap(), &draft).unwrap();
+    let active =
+        reload_with_access_draft(path.to_str().unwrap(), &draft, &saved.access_control).unwrap();
     assert_eq!(active.access_control.mode, AccessControlMode::Whitelist);
     assert_eq!(active.access_control.entries, ["192.0.2.5"]);
     assert_eq!(
@@ -36,6 +37,22 @@ fn access_draft_keeps_pending_entries_and_nested_dynamic_changes() {
     assert!(persisted.access_control.entries.is_empty());
     let details = format_dynamic_whitelist_detail_lines(&active, &DynamicWhitelistState::default());
     assert!(details.iter().any(|line| line == "1) name: alpha"));
+}
+
+#[test]
+fn access_draft_refuses_concurrently_edited_static_entries() {
+    let dir = safe_write_dir("access-conflict");
+    let path = dir.join("nat.toml");
+    let mut draft = TomlConfig::default();
+    let original = draft.access_control.clone();
+    let mut latest = draft.clone();
+    add_access_entry(&mut draft, "192.0.2.5".into());
+    add_access_entry(&mut latest, "192.0.2.6".into());
+    std::fs::write(&path, latest.to_toml_string().unwrap()).unwrap();
+
+    let err = reload_with_access_draft(path.to_str().unwrap(), &draft, &original).unwrap_err();
+    assert!(err.to_string().contains("配置已被其他操作修改"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

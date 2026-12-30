@@ -106,59 +106,75 @@ impl NftCellBuilder for NftCell {
                 let rule_key = last_good::rule_key_for_cell(self);
 
                 // 域名解析：先 live；失败时按配置回退到 last-good 缓存
-                let (dst_ip, source) = match ip::remote_ip_with_dns(domain, ip_version, dns_config)
+                let (dst_ip, source) = if let Some(previous) = rule_key
+                    .as_deref()
+                    .and_then(|key| resolution_log.previous(key))
                 {
-                    Ok(ip) => {
-                        if let Some(rule_key) = &rule_key {
-                            resolution_log.record(ResolutionEvent::LiveResolved {
-                                rule_id: id_str.clone(),
-                                rule_key: Some(rule_key.clone()),
-                                comment: user_comment.clone(),
-                                domain: domain.clone(),
-                                ip: ip.clone(),
-                            });
+                    // 仅来源刷新时保留目标及其原始域名，不生成新的解析/告警事件。
+                    match previous {
+                        None => return Ok(String::new()),
+                        Some((_, ResolveSource::LastGood))
+                            if !last_good_config.enabled
+                                || !last_good_config.use_last_good_on_dns_failure =>
+                        {
+                            return Ok(String::new());
                         }
-                        (ip, ResolveSource::Live)
+                        Some(target) => target.clone(),
                     }
-                    Err(e) => {
-                        match rule_key.as_deref().and_then(|rule_key| {
-                            last_good::fallback_ip_for_rule(
-                                last_good_config,
-                                last_good_state,
-                                &id_str,
-                                rule_key,
-                                domain,
-                            )
-                        }) {
-                            Some(cached)
-                                if matches_ip_version(&cached.last_good_ip, ip_version) =>
-                            {
-                                warn!(
-                                    "domain resolve failed for rule id={id_str} ({domain}): {e}; using last-good IP {}",
-                                    cached.last_good_ip
-                                );
-                                resolution_log.record(ResolutionEvent::LastGoodUsed {
+                } else {
+                    match ip::remote_ip_with_dns(domain, ip_version, dns_config) {
+                        Ok(ip) => {
+                            if let Some(rule_key) = &rule_key {
+                                resolution_log.record(ResolutionEvent::LiveResolved {
                                     rule_id: id_str.clone(),
-                                    rule_key: rule_key.clone(),
+                                    rule_key: Some(rule_key.clone()),
                                     comment: user_comment.clone(),
                                     domain: domain.clone(),
-                                    ip: cached.last_good_ip.clone(),
-                                    original_error: e.to_string(),
+                                    ip: ip.clone(),
                                 });
-                                (cached.last_good_ip.clone(), ResolveSource::LastGood)
                             }
-                            _ => {
-                                warn!(
-                                    "domain resolve failed for rule id={id_str} ({domain}): {e}; no usable last-good cache, skipping rule"
-                                );
-                                resolution_log.record(ResolutionEvent::ResolveFailedNoCache {
-                                    rule_id: id_str.clone(),
-                                    rule_key: rule_key.clone(),
-                                    comment: user_comment.clone(),
-                                    domain: domain.clone(),
-                                    original_error: e.to_string(),
-                                });
-                                return Ok(String::new());
+                            (ip, ResolveSource::Live)
+                        }
+                        Err(e) => {
+                            match rule_key.as_deref().and_then(|rule_key| {
+                                last_good::fallback_ip_for_rule(
+                                    last_good_config,
+                                    last_good_state,
+                                    &id_str,
+                                    rule_key,
+                                    domain,
+                                )
+                            }) {
+                                Some(cached)
+                                    if matches_ip_version(&cached.last_good_ip, ip_version) =>
+                                {
+                                    warn!(
+                                        "domain resolve failed for rule id={id_str} ({domain}): {e}; using last-good IP {}",
+                                        cached.last_good_ip
+                                    );
+                                    resolution_log.record(ResolutionEvent::LastGoodUsed {
+                                        rule_id: id_str.clone(),
+                                        rule_key: rule_key.clone(),
+                                        comment: user_comment.clone(),
+                                        domain: domain.clone(),
+                                        ip: cached.last_good_ip.clone(),
+                                        original_error: e.to_string(),
+                                    });
+                                    (cached.last_good_ip.clone(), ResolveSource::LastGood)
+                                }
+                                _ => {
+                                    warn!(
+                                        "domain resolve failed for rule id={id_str} ({domain}): {e}; no usable last-good cache, skipping rule"
+                                    );
+                                    resolution_log.record(ResolutionEvent::ResolveFailedNoCache {
+                                        rule_id: id_str.clone(),
+                                        rule_key: rule_key.clone(),
+                                        comment: user_comment.clone(),
+                                        domain: domain.clone(),
+                                        original_error: e.to_string(),
+                                    });
+                                    return Ok(String::new());
+                                }
                             }
                         }
                     }
@@ -917,6 +933,7 @@ pub(crate) fn last_good_identities_from_runtime_cells(
 // TOML配置示例函数
 pub fn toml_example(conf: &str) -> Result<(), io::Error> {
     let example_config = TomlConfig {
+        source_revision: 0,
         global: Default::default(),
         rules: vec![
             NftCell::Single {

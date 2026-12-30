@@ -786,6 +786,55 @@ pub(super) fn safe_write_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn stale_menu_and_quota_writers_cannot_overwrite_each_other() {
+    let dir = safe_write_dir("concurrent");
+    let target = dir.join("nat.toml");
+    let path = target.to_str().unwrap();
+    let backups = dir.join("backups");
+    let audit = nat_common::AuditConfig {
+        enabled: false,
+        ..Default::default()
+    };
+    let initial = "rules = []\n";
+    std::fs::write(path, initial).unwrap();
+    let config = load_toml_config(path).unwrap();
+    assert!(!config.to_toml_string().unwrap().contains("source_revision"));
+    let start = std::sync::Barrier::new(2);
+    let write = |revision, content, reason| {
+        start.wait();
+        safe_write_config_to(&backups, &audit, path, revision, content, reason)
+    };
+    let quota = "rules = []\n# quota\n";
+    let menu = "rules = []\n# menu\n";
+    let (a, b) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            write(
+                nat_common::stable_script_hash(initial),
+                quota,
+                "quota.auto_disable",
+            )
+        });
+        let result = write(config.source_revision, menu, "rule.toggle");
+        (result, other.join().unwrap())
+    });
+    let (winner, loser, content) = if a.is_ok() {
+        (a, b, menu)
+    } else {
+        (b, a, quota)
+    };
+    assert_eq!(std::fs::read_to_string(winner.unwrap()).unwrap(), initial);
+    assert!(
+        loser
+            .unwrap_err()
+            .to_string()
+            .contains("配置已被其他操作修改")
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn safe_write_config_to_creates_backup_and_writes_atomically() {
     let dir = safe_write_dir("happy");
     let backup_dir = dir.join("backup");
@@ -801,6 +850,7 @@ fn safe_write_config_to_creates_backup_and_writes_atomically() {
         &backup_dir,
         &audit_cfg,
         target.to_str().unwrap(),
+        nat_common::stable_script_hash("old = true\n"),
         "new = true\n",
         "telegram.toggle",
     )
@@ -847,6 +897,7 @@ fn assert_reason_still_creates_backup(reason: &str) {
         &backup_dir,
         &audit_cfg,
         target.to_str().unwrap(),
+        nat_common::stable_script_hash("old = true\n"),
         "new = true\n",
         reason,
     )
@@ -911,6 +962,7 @@ fn assert_backup_failure_keeps_original(reason: &str) {
         &backup_dir,
         &audit_cfg,
         target.to_str().unwrap(),
+        nat_common::stable_script_hash("old = true\n"),
         "new = true\n",
         reason,
     );
@@ -955,6 +1007,7 @@ fn safe_write_config_to_when_rename_fails_keeps_original() {
         &backup_dir,
         &audit_cfg,
         unwritable.to_str().unwrap(),
+        nat_common::stable_script_hash(&original),
         "new = true\n",
         "rule.add.single",
     );
@@ -980,6 +1033,7 @@ fn safe_write_config_to_audit_does_not_leak_bot_token() {
         &backup_dir,
         &audit_cfg,
         target.to_str().unwrap(),
+        nat_common::stable_script_hash("old = 1\n"),
         "new = 1\n",
         "telegram.toggle",
     )

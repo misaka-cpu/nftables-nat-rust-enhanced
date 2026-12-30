@@ -36,7 +36,7 @@ const NFTABLES_ETC: &str = "/etc/nftables-nat";
 const FILE_NAME_SCRIPT: &str = "/etc/nftables-nat/nat-diy.nft";
 const BACKUP_DIR: &str = "/etc/nftables-nat/backups";
 // v0.6.1：apply / rollback 相关函数与 MANAGED_TABLES 列表已搬到 `apply` 模块。
-use apply::apply_nft_script;
+use apply::RefreshLock;
 const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
 const IPV6_FORWARD: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 const CARGO_CRATE_NAME: &str = env!("CARGO_CRATE_NAME");
@@ -140,6 +140,7 @@ fn global_prepare() -> Result<(), io::Error> {
 fn handle_loop(args: &Args) -> Result<(), io::Error> {
     // v0.6.1：用稳定 FNV-1a hash 代替整 String 比较，便于日志/audit；语义与旧整字符串相等等价。
     let mut latest_script_hash: Option<u64> = None;
+    let mut resolution_log = ResolutionLog::new();
     let mut last_stats_collect = None;
     let mut pending_stats_rules: Option<Vec<config::RuntimeCell>> = None;
     let mut last_ddns_refresh = None;
@@ -241,6 +242,12 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             if nat_cells.is_empty() {
                 info!("no rules configured, waiting for config changes");
             }
+            let refresh = RefreshLock::acquire(FILE_NAME_SCRIPT)?;
+            // 菜单 9 和服务在不同进程。上次成功应用的内容改变时，不沿用旧目标。
+            if !refresh.matches(latest_script_hash) {
+                latest_script_hash = None;
+            }
+            let refresh_targets = ddns_due || latest_script_hash.is_none();
             let mut last_good_state = LastGoodState::load(&last_good_config.file);
             prune_last_good_state_for_runtime_cells(
                 &last_good_config,
@@ -273,6 +280,7 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                     error!(
                         "读取 dynamic_whitelist file_sources 失败，保持上一版已应用规则并等待下一次刷新: {e}"
                     );
+                    drop(refresh);
                     sleep(next_loop_sleep_with_dynamic_whitelist(
                         refresh_interval,
                         &stats_config,
@@ -295,7 +303,10 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             );
             let effective_access_config =
                 access_config_with_dynamic_whitelist(&access_config, &dynamic_whitelist_ips);
-            let resolution_log = ResolutionLog::new();
+            if refresh_targets {
+                last_ddns_refresh = Some(loop_now);
+                resolution_log = ResolutionLog::new();
+            }
             let script = match build_new_script_with_global(
                 global_config.enabled,
                 &nat_cells,
@@ -311,12 +322,13 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             ) {
                 Ok(script) => script,
                 Err(e) => {
-                    let events = resolution_log.drain();
+                    let events = resolution_log.drain_and_remember();
                     persist_ddns_refresh(&last_good_config, &mut last_good_state, &events, false);
                     dns_alerts::targets(&last_good_config.file, &telegram_config, &events, false);
                     error!(
                         "解析域名或生成 nftables 脚本失败，保持上一版已应用规则并等待下一次解析: {e}"
                     );
+                    drop(refresh);
                     sleep(next_loop_sleep_with_dynamic_whitelist(
                         refresh_interval,
                         &stats_config,
@@ -332,10 +344,12 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                     continue;
                 }
             };
-            let resolution_events = resolution_log.drain();
+            let resolution_events = resolution_log.drain_and_remember();
             audit_resolution_events(&audit_config, &resolution_events);
-            last_ddns_refresh = Some(loop_now);
             let mut finish_refresh = |applied| {
+                if !refresh_targets && resolution_events.is_empty() {
+                    return;
+                }
                 persist_ddns_refresh(
                     &last_good_config,
                     &mut last_good_state,
@@ -346,7 +360,7 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                     &last_good_config.file,
                     &telegram_config,
                     &resolution_events,
-                    true,
+                    refresh_targets,
                 );
             };
             prepare::check_and_prepare().inspect_err(|_| finish_refresh(false))?;
@@ -365,11 +379,7 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                     "nftables脚本如下（script_hash={}）：\n{script}",
                     nat_common::hash::format_hash_hex(current_script_hash)
                 );
-                File::create(FILE_NAME_SCRIPT)
-                    .and_then(|mut file| file.write_all(script.as_bytes()))
-                    .inspect_err(|_| finish_refresh(false))?;
-
-                let result = apply_nft_script(FILE_NAME_SCRIPT);
+                let result = refresh.apply(&script, current_script_hash);
                 finish_refresh(result.is_ok());
                 match result {
                     Ok(()) => {
@@ -431,6 +441,12 @@ pub(crate) fn run_check_only(args: &Args) -> Result<(), io::Error> {
 pub(crate) fn run_check_only_with(args: &Args, nft_bin: &str) -> Result<(), io::Error> {
     let runtime_config = load_runtime_config(args);
     let nat_cells = parse_conf(args).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    for cell in &nat_cells {
+        if let config::RuntimeCell::Rule(rule) = cell {
+            rule.validate_target_ip_version()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
     let last_good_state = LastGoodState::load(&runtime_config.last_good.file);
     let dynamic_whitelist_state =
         DynamicWhitelistState::load(&runtime_config.dynamic_whitelist.state_file);
@@ -525,6 +541,7 @@ fn bind_applied_stats(config: &StatsConfig, cells: &[config::RuntimeCell], fresh
 }
 
 pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
+    let refresh = RefreshLock::acquire(FILE_NAME_SCRIPT)?;
     let runtime_config = load_runtime_config(args);
     if runtime_config.stats.enabled {
         let _ = collect_and_maybe_notify(
@@ -615,10 +632,7 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
         );
     };
     prepare::check_and_prepare().inspect_err(|_| finish_refresh(false))?;
-    let mut file = File::create(FILE_NAME_SCRIPT).inspect_err(|_| finish_refresh(false))?;
-    file.write_all(script.as_bytes())
-        .inspect_err(|_| finish_refresh(false))?;
-    let result = apply_nft_script(FILE_NAME_SCRIPT);
+    let result = refresh.apply(&script, nat_common::stable_script_hash(&script));
     finish_refresh(result.is_ok());
     match result {
         Ok(()) => {
@@ -957,12 +971,19 @@ fn maybe_notify_dynamic_whitelist_changes_with<F>(
 ) where
     F: FnMut(&str, &[(&str, &str)]) -> Result<(), String>,
 {
-    if !config.enabled || !config.notify_on_change || !dns_alerts::configured(telegram_config) {
+    if !config.enabled {
         return;
     }
-    let recovering = dns_alerts::sources(&config.state_file, events, |text| {
-        traffic_stats::send_telegram_with(telegram_config, text, &mut sender)
-    });
+    let notify = config.notify_on_change && dns_alerts::configured(telegram_config);
+    let recovering = dns_alerts::sources(
+        &config.state_file,
+        notify.then_some(telegram_config.chat_id.as_str()),
+        events,
+        |text| traffic_stats::send_telegram_with(telegram_config, text, &mut sender),
+    );
+    if !notify {
+        return;
+    }
     for event in events {
         let DynamicWhitelistEvent::Change {
             name,
@@ -988,6 +1009,7 @@ fn maybe_notify_dynamic_whitelist_changes_with<F>(
         {
             continue;
         }
+        let name = dns_alerts::source_label(name);
         let message = format!(
             "dynamic whitelist changed\n\
              name: {name}\n\
@@ -1665,6 +1687,111 @@ file = "{}"
         )
         .unwrap();
         toml_path
+    }
+
+    #[test]
+    fn manual_refresh_invalidates_daemon_hash_and_failed_apply_never_confirms() {
+        let fake = FakeNftEnv::new("manual-ddns");
+        let lock = || RefreshLock::acquire(fake.script_path.to_str().unwrap()).unwrap();
+        let apply = |script: &str| {
+            lock().apply_with(
+                script,
+                nat_common::stable_script_hash(script),
+                fake.nft_bin.to_str().unwrap(),
+                &fake.backup_dir,
+            )
+        };
+        let a = Some(nat_common::stable_script_hash("A"));
+        let b = Some(nat_common::stable_script_hash("B"));
+        assert!(!lock().matches(None));
+        apply("A").unwrap();
+        assert!(lock().matches(a));
+        apply("B").unwrap();
+        assert!(!lock().matches(a));
+        assert!(lock().matches(b));
+        fs::write(&fake.check_fail_marker, "").unwrap();
+        assert!(apply("A").is_err());
+        assert!(!lock().matches(a));
+        fs::remove_file(&fake.check_fail_marker).unwrap();
+        apply("A").unwrap();
+        assert!(lock().matches(a));
+    }
+
+    #[test]
+    fn whitelist_only_round_updates_sources_without_retrying_or_counting_target_dns() {
+        let mut cells = single_ipv4_tcp_cell();
+        let config::RuntimeCell::Rule(rule) = &mut cells[0] else {
+            unreachable!()
+        };
+        if let nat_common::NftCell::Single { domain, .. } = rule {
+            *domain = "target.example.test".into();
+        }
+        let key = last_good::rule_key_for_cell(rule);
+        let mut log = ResolutionLog::new();
+        let render = |log: &ResolutionLog, source: &str| {
+            let access = nat_common::AccessControlConfig {
+                mode: nat_common::AccessControlMode::Whitelist,
+                entries: vec![source.into()],
+            };
+            build_new_script(
+                &cells,
+                &Default::default(),
+                &access,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                log,
+            )
+            .unwrap()
+        };
+        log.record(ResolutionEvent::LiveResolved {
+            rule_id: "r0".into(),
+            rule_key: key.clone(),
+            domain: "target.example.test".into(),
+            comment: None,
+            ip: "203.0.113.9".into(),
+        });
+        log.drain_and_remember();
+        for source in ["192.0.2.1", "192.0.2.2"] {
+            let script = render(&log, source);
+            assert!(script.contains(source) && script.contains("dnat to 203.0.113.9:80"));
+            assert!(log.drain_and_remember().is_empty());
+        }
+        log.record(ResolutionEvent::ResolveFailedNoCache {
+            rule_id: "r0".into(),
+            rule_key: key,
+            domain: "target.example.test".into(),
+            comment: None,
+            original_error: "offline".into(),
+        });
+        log.drain_and_remember();
+        assert!(!render(&log, "192.0.2.2").contains("dnat to"));
+        assert!(log.drain().is_empty());
+    }
+
+    #[test]
+    fn check_only_rejects_literal_ip_family_mismatch_before_nft() {
+        let fake = FakeNftEnv::new("wrong-ip-family");
+        let config = write_check_only_toml(&fake.root, &fake.root.join("allow.txt"));
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace("10.100.0.10", "2001:db8::2");
+        fs::write(&config, text).unwrap();
+        let args = Args::try_parse_from([
+            "nat",
+            "--toml",
+            config.to_str().unwrap(),
+            "--check-only",
+            "--output-script",
+            fake.root.join("preview.nft").to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = run_check_only_with(&args, fake.nft_bin.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(fake.log_lines().is_empty());
     }
 
     #[test]
@@ -2673,6 +2800,110 @@ refresh_interval_seconds = 123
         );
         assert!(sent[2].contains("203.0.113.8"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn whitelist_alerts(name: &str, rounds: &[(&str, bool, bool)]) -> Vec<(usize, String)> {
+        let dir = tempdir("whitelist-alerts");
+        let mut config = DynamicWhitelistConfig {
+            enabled: true,
+            state_file: dir.join("sources.json").to_string_lossy().into_owned(),
+            domains: vec![nat_common::DynamicWhitelistDomainConfig {
+                name: name.into(),
+                domain: "home.example.com".into(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let mut state = DynamicWhitelistState::default();
+        let mut sent = Vec::new();
+        for (index, &(chat, notify, up)) in rounds.iter().enumerate() {
+            config.notify_on_change = notify;
+            let telegram = TelegramConfig {
+                enabled: true,
+                bot_token: "TEST_TOKEN".into(),
+                chat_id: chat.into(),
+                ..Default::default()
+            };
+            let refreshed = dynamic_whitelist::refresh_state_with_resolver(
+                &config,
+                &state,
+                |_| {
+                    up.then(|| vec!["203.0.113.7".parse().unwrap()])
+                        .ok_or_else(|| "offline".into())
+                },
+                chrono::Utc::now(),
+            );
+            maybe_notify_dynamic_whitelist_changes_with(
+                &config,
+                &telegram,
+                &state,
+                &refreshed.events,
+                |_, params| {
+                    sent.push((
+                        index + 1,
+                        params
+                            .iter()
+                            .find(|(k, _)| *k == "text")
+                            .unwrap()
+                            .1
+                            .to_owned(),
+                    ));
+                    Ok(())
+                },
+            );
+            state = refreshed.state;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        sent
+    }
+
+    #[test]
+    fn dns_alerts_whitelist_mute_and_change_chat_do_not_mix_incidents() {
+        let fail = ("42", true, false);
+        let muted_ok = ("42", false, true);
+        let other = ("43", true, false);
+        let sent = whitelist_alerts(
+            "home",
+            &[
+                fail,
+                fail,
+                muted_ok,
+                fail,
+                fail,
+                fail,
+                muted_ok,
+                fail,
+                fail,
+                fail,
+                other,
+                other,
+                other,
+                ("43", true, true),
+            ],
+        );
+        assert_eq!(
+            sent.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [6, 10, 13, 14]
+        );
+        assert!(sent[..3].iter().all(|s| s.1.contains("解析失败")));
+        assert!(sent[3].1.contains("解析恢复"));
+    }
+
+    #[test]
+    fn dns_alerts_long_source_name_preserves_domain_and_recovery() {
+        let fail = ("42", true, false);
+        let sent = whitelist_alerts(
+            &"x".repeat(3800),
+            &[fail, fail, fail, fail, ("42", true, true)],
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, 3);
+        assert!(sent[0].1.contains("解析失败"));
+        assert!(sent[1].1.contains("解析恢复") && sent[1].1.contains("203.0.113.7"));
+        assert!(
+            sent.iter()
+                .all(|s| s.1.len() <= 4096 && s.1.contains("home.example.com"))
+        );
     }
 
     #[test]

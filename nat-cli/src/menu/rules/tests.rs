@@ -9,6 +9,7 @@ use nat_common::{StatsConfig, stats as traffic_stats};
 #[test]
 fn adds_single_rule_to_toml_config() {
     let mut config = TomlConfig {
+        source_revision: 0,
         global: Default::default(),
         rules: Vec::new(),
         dns: Default::default(),
@@ -72,6 +73,7 @@ fn add_single_rule_persists_snat_ip() {
 #[test]
 fn adds_range_rule_to_toml_config() {
     let mut config = TomlConfig {
+        source_revision: 0,
         global: Default::default(),
         rules: Vec::new(),
         dns: Default::default(),
@@ -104,6 +106,85 @@ fn adds_range_rule_to_toml_config() {
     .unwrap();
     assert_eq!(config.rules.len(), 1);
     assert!(matches!(config.rules[0], NftCell::Range { .. }));
+}
+
+#[test]
+fn add_rule_rejects_overlapping_ports_without_appending() {
+    let mut config = config_with_rules(vec![edit_test_single_rule(
+        40123,
+        80,
+        "192.0.2.1",
+        Protocol::Tcp,
+    )]);
+    let add = |cfg: &mut TomlConfig, protocol, family| {
+        add_single_rule(
+            cfg,
+            40123,
+            81,
+            "other.example".into(),
+            protocol,
+            family,
+            RuleExtras::default(),
+        )
+    };
+    assert!(
+        add(&mut config, Protocol::Tcp, IpVersion::V4)
+            .unwrap_err()
+            .contains("已有规则 1")
+    );
+    assert!(
+        add_range_rule(
+            &mut config,
+            40122,
+            40124,
+            "other.example".into(),
+            Protocol::All,
+            IpVersion::All,
+            RuleExtras::default(),
+        )
+        .is_err()
+    );
+    assert_eq!(config.rules.len(), 1);
+    add(&mut config, Protocol::Udp, IpVersion::V4).unwrap();
+    add(&mut config, Protocol::Tcp, IpVersion::V6).unwrap();
+    config.rules[0].set_enabled(false);
+    add(&mut config, Protocol::Tcp, IpVersion::V4).unwrap();
+}
+
+#[test]
+fn add_rule_and_edit_reject_mismatched_ip_version() {
+    let mut cfg = TomlConfig::default();
+    assert!(
+        add_single_rule(
+            &mut cfg,
+            8000,
+            80,
+            "2001:db8::2".into(),
+            Protocol::Tcp,
+            IpVersion::V4,
+            RuleExtras::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        add_range_rule(
+            &mut cfg,
+            8000,
+            8001,
+            "192.0.2.9".into(),
+            Protocol::Tcp,
+            IpVersion::V6,
+            RuleExtras::default(),
+        )
+        .is_err()
+    );
+    assert!(cfg.rules.is_empty());
+    let old = edit_test_single_rule(8000, 80, "old.example", Protocol::Tcp);
+    let patch = RuleEditPatch {
+        target: Some("2001:db8::2".into()),
+        ..Default::default()
+    };
+    assert!(build_edited_rule(&old, &patch).is_err());
 }
 
 fn sample_port_conflict(port: u16) -> PortConflict {
@@ -287,7 +368,7 @@ fn port_conflict_ss_missing_warns_without_blocking() {
         panic!("expected unavailable");
     };
     assert!(reason.contains("未找到 ss 命令"));
-    assert!(reason.contains("将继续添加"));
+    assert!(reason.contains("将继续操作"));
 }
 
 #[test]
@@ -448,6 +529,7 @@ fn edit_rule_safe_write_uses_rule_edit_reason_and_backup() {
         &backup_dir,
         &audit_cfg,
         target.to_str().unwrap(),
+        nat_common::stable_script_hash("rules = []\n"),
         "rules = []\n\n[global]\nenabled = false\n",
         "rule.edit",
     )

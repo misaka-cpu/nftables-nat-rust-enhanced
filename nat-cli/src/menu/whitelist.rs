@@ -245,6 +245,23 @@ fn parse_source_ddns_name(value: &str) -> io::Result<String> {
     Ok(value.to_string())
 }
 
+fn parse_new_source_domain(config: &TomlConfig, name: &str, domain: &str) -> io::Result<String> {
+    nat_common::validate_dynamic_whitelist_domain(domain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if config
+        .dynamic_whitelist
+        .domains
+        .iter()
+        .any(|entry| entry.name == name && entry.domain == domain)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "同名同域的 DDNS 来源已存在，可返回后选择 4 启用或禁用该来源。",
+        ));
+    }
+    Ok(domain.to_string())
+}
+
 fn add_dynamic_whitelist_domain_interactive(
     path: &str,
     config: &TomlConfig,
@@ -254,9 +271,7 @@ fn add_dynamic_whitelist_domain_interactive(
         return Ok(MenuOutcome::Cancelled);
     };
     let Some(domain) = prompt_field("请输入 DDNS 域名 domain: ", |value| {
-        nat_common::validate_dynamic_whitelist_domain(value)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Ok(value.to_string())
+        parse_new_source_domain(config, &name, value)
     })?
     else {
         return Ok(MenuOutcome::Cancelled);

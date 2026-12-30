@@ -4,7 +4,11 @@ use nat_common::{TomlConfig, quota, stats as traffic_stats};
 use serde_json::json;
 use std::io;
 
-use super::rules::{editable_sport, format_rule, rule_status, validate_rule_edit_conflicts};
+use super::rules::{
+    PortConflict, PortConflictAction, PortConflictCheck, RuleIngress, audit_port_conflict_override,
+    check_listening_port_conflicts, confirm_listener_override, editable_sport, format_rule,
+    rule_ingress, rule_status, validate_rule_edit_conflicts,
+};
 use super::{
     audit_cli, confirm, is_cancel, load_toml_config, print_config_saved_hint, prompt, prompt_index,
     save_toml_config, wait_enter_to_return,
@@ -88,6 +92,9 @@ fn prepare(
     }
     if enabled {
         for &i in &selected {
+            config.rules[i].validate_target_ip_version().map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("规则 {}：{e}", i + 1))
+            })?;
             validate_rule_edit_conflicts(config, i, &config.rules[i]).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -97,6 +104,47 @@ fn prepare(
         }
     }
     Ok(selected)
+}
+
+type PortOverrides = Vec<(RuleIngress, Vec<PortConflict>)>;
+
+// 一批启用只读取一次 ss。任何一条取消都放弃整批，保存成功后再记录放行审计。
+fn confirm_enable_ports(
+    config: &TomlConfig,
+    changed: &BTreeSet<usize>,
+    check: PortConflictCheck,
+    mut ask: impl FnMut(u16, u16, Vec<PortConflict>) -> io::Result<PortConflictAction>,
+) -> io::Result<Option<PortOverrides>> {
+    let mut overrides = Vec::new();
+    let listeners = match check {
+        PortConflictCheck::Clear => return Ok(Some(overrides)),
+        PortConflictCheck::Unavailable(warning) => {
+            println!("warning: {warning}");
+            return Ok(Some(overrides));
+        }
+        PortConflictCheck::Conflicts(listeners) => listeners,
+    };
+    for ingress in changed
+        .iter()
+        .filter_map(|&i| rule_ingress(&config.rules[i]))
+    {
+        let ports = ingress.ports;
+        let conflicts: Vec<_> = listeners
+            .iter()
+            .filter(|entry| (ports.start..=ports.end).contains(&entry.port))
+            .cloned()
+            .collect();
+        if !conflicts.is_empty() {
+            let PortConflictAction::Proceed {
+                override_conflicts, ..
+            } = ask(ports.start, ports.end, conflicts)?
+            else {
+                return Ok(None);
+            };
+            overrides.push((ingress, override_conflicts));
+        }
+    }
+    Ok(Some(overrides))
 }
 
 pub(super) fn toggle(
@@ -121,12 +169,34 @@ pub(super) fn toggle(
             return Ok(());
         }
     }
+    let mut overrides = Vec::new();
+    if enabled {
+        let Some(confirmed) = confirm_enable_ports(
+            &config,
+            &changed,
+            check_listening_port_conflicts(1, u16::MAX),
+            confirm_listener_override,
+        )?
+        else {
+            return Ok(());
+        };
+        overrides = confirmed;
+    }
     let reason = if batch {
         "rule.batch.toggle"
     } else {
         "rule.toggle"
     };
     save_toml_config(path, &config, reason)?;
+    for (ingress, conflicts) in overrides {
+        audit_port_conflict_override(
+            path,
+            ingress.ports.start,
+            ingress.ports.end,
+            ingress.protocol,
+            &conflicts,
+        );
+    }
     if enabled && changed.iter().any(|&i| config.rules[i].quota_enabled()) {
         reset_quota_notifications(&config, &changed);
     }
@@ -242,6 +312,47 @@ src_port=53
         let mut cfg = sample()?;
         cfg.rules[1].set_enabled(true);
         assert!(prepare(&mut cfg, BTreeSet::from([0]), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn enable_rejects_legacy_target_family_mismatch() -> io::Result<()> {
+        let mut cfg = sample()?;
+        if let nat_common::NftCell::Single {
+            domain, ip_version, ..
+        } = &mut cfg.rules[0]
+        {
+            *domain = "2001:db8::2".into();
+            *ip_version = nat_common::IpVersion::V4;
+        }
+        assert!(prepare(&mut cfg, BTreeSet::from([0]), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn enable_checks_only_changed_ports_and_cancel_discards_all_overrides() -> io::Result<()> {
+        use super::super::rules::{parse_ss_listening_conflicts, port_conflict_action_from_answer};
+        let mut cfg = sample()?;
+        cfg.rules[2].set_enabled(false);
+        let changed = prepare(&mut cfg, BTreeSet::from([1, 2]), true)?;
+        let ss = "tcp LISTEN 0 128 0.0.0.0:8001 *:*\ntcp LISTEN 0 128 0.0.0.0:8100 *:*";
+        let listeners =
+            || PortConflictCheck::Conflicts(parse_ss_listening_conflicts(ss, 1, u16::MAX));
+        let mut seen = Vec::new();
+        let result = confirm_enable_ports(&cfg, &changed, listeners(), |start, end, hits| {
+            seen.push((start, end, hits[0].port));
+            let choice = if start == 8100 { "" } else { "y" };
+            Ok(port_conflict_action_from_answer(hits, choice))
+        })?;
+        assert_eq!(seen, [(7999, 8001, 8001), (8100, 8100, 8100)]);
+        assert!(result.is_none());
+        let approved =
+            confirm_enable_ports(&cfg, &BTreeSet::from([2]), listeners(), |_, _, hits| {
+                Ok(port_conflict_action_from_answer(hits, "y"))
+            })?
+            .unwrap_or_default();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].1[0].port, 8100);
         Ok(())
     }
 

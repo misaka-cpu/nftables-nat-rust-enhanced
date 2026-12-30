@@ -11,6 +11,19 @@ fn source_ddns_name_is_checked_before_domain_input() {
 }
 
 #[test]
+fn source_ddns_duplicate_is_rejected_even_if_disabled() {
+    let cfg = dynamic_whitelist_brief_config(
+        AccessControlMode::Whitelist,
+        true,
+        &[("home", "home.example.com", false)],
+        false,
+    );
+    assert!(parse_new_source_domain(&cfg, "home", "home.example.com").is_err());
+    assert!(parse_new_source_domain(&cfg, "office", "home.example.com").is_ok());
+    assert!(parse_new_source_domain(&cfg, "home", "other.example.com").is_ok());
+}
+
+#[test]
 fn dynamic_whitelist_status_mentions_whitelist_requirement_and_stale_counts() {
     let mut cfg = make_config(AccessControlMode::Off, &[], false, false, false);
     cfg.dynamic_whitelist.enabled = true;
