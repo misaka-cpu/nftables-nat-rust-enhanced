@@ -160,7 +160,7 @@ fn reset_quota_notifications(config: &TomlConfig, changed: &BTreeSet<usize>) {
                 quota::format_bytes(usage.limit_bytes)
             );
         }
-        state.clear_for_rule(&usage.rule_id);
+        state.clear_for_rule(&usage.notify_id);
     }
     if let Err(e) = state.save(&config.quota.state_file) {
         warn!(

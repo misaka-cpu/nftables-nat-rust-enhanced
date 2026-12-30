@@ -250,7 +250,9 @@ where
                 });
             }
             Err(error) => {
-                let last_good_ips = last_good_ips_for_config(config, previous_domain);
+                let last_good_ips = previous_domain
+                    .map(|state| allowed_cached_ips(config, &state.last_good_ips))
+                    .unwrap_or_default();
                 let using_last_good =
                     config.use_last_good_on_dns_failure && !last_good_ips.is_empty();
                 let (current_ips, effective_sources) = if using_last_good {
@@ -294,24 +296,26 @@ where
     }
 }
 
-fn last_good_ips_for_config(
-    config: &DynamicWhitelistConfig,
-    previous_domain: Option<&DynamicWhitelistDomainState>,
-) -> Vec<String> {
-    previous_domain
-        .map(|state| {
-            state
-                .last_good_ips
-                .iter()
-                .filter(|raw| match raw.parse::<IpAddr>() {
-                    Ok(IpAddr::V4(_)) => config.resolve_ipv4,
-                    Ok(IpAddr::V6(_)) => config.resolve_ipv6,
-                    Err(_) => false,
-                })
-                .cloned()
-                .collect()
+fn allowed_cached_ips(config: &DynamicWhitelistConfig, ips: &[String]) -> Vec<String> {
+    ips.iter()
+        .filter(|raw| match raw.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => config.resolve_ipv4,
+            Ok(IpAddr::V6(_)) => config.resolve_ipv6,
+            Err(_) => false,
         })
-        .unwrap_or_default()
+        .cloned()
+        .collect()
+}
+
+/// 两次 DNS 刷新之间配置可能已变更，不能直接沿用旧的放行范围。
+pub fn current_ips_for_domain(
+    config: &DynamicWhitelistConfig,
+    state: &DynamicWhitelistDomainState,
+) -> Vec<String> {
+    if !config.enabled || (state.stale && !config.use_last_good_on_dns_failure) {
+        return Vec::new();
+    }
+    allowed_cached_ips(config, &state.current_ips)
 }
 
 /// 把原始 IP 列表按 IPv4 CIDR 扩展规则转换为最终生效来源条目。
@@ -360,38 +364,20 @@ pub fn current_ips_for_config(
         else {
             continue;
         };
-        for ip in &domain_state.current_ips {
-            values.insert(ip.clone());
-        }
+        values.extend(current_ips_for_domain(config, domain_state));
     }
     values.into_iter().collect()
 }
 
-/// 返回当前 enabled domains 的「生效来源条目」集合，已应用 `cidr_expand_ipv4` 扩展。
-///
-/// 为兼容旧 state（没有 `effective_sources` / `cidr_expand_ipv4` 字段），或配置中
-/// `cidr_expand_ipv4` 与 state 中记录的不一致时，会基于 `current_ips` 即时重算，
-/// 避免在两次刷新之间使用陈旧的扩展结果。
+/// 先按当前解析和回退配置过滤域名缓存，再使用当前的 IPv4 扩展范围。
 pub fn effective_sources_for_config(
     config: &DynamicWhitelistConfig,
     state: &DynamicWhitelistState,
 ) -> Vec<String> {
-    if !config.enabled {
-        return Vec::new();
-    }
-    let mut values = BTreeSet::new();
-    for domain_config in config.domains.iter().filter(|domain| domain.enabled) {
-        let Some(domain_state) =
-            state.find_domain_state(&domain_config.name, &domain_config.domain)
-        else {
-            continue;
-        };
-        let sources = effective_sources_view(domain_state, config.cidr_expand_ipv4);
-        for entry in sources {
-            values.insert(entry);
-        }
-    }
-    values.into_iter().collect()
+    expand_effective_sources(
+        &current_ips_for_config(config, state),
+        config.cidr_expand_ipv4,
+    )
 }
 
 pub fn file_sources_for_config(config: &DynamicWhitelistConfig) -> io::Result<Vec<String>> {
@@ -464,11 +450,8 @@ fn read_file_sources_impl(paths: &[String]) -> io::Result<(Vec<String>, Vec<Stri
     Ok((values.into_iter().collect(), empty_paths))
 }
 
-/// 取单个 domain state 的「生效来源条目」视图。
-///
-/// 若 state 中的 `cidr_expand_ipv4` 与配置一致且 `effective_sources` 已经记录，
-/// 则直接返回；否则按配置即时基于 `current_ips` 重新扩展，保证旧 state 与
-/// 模式切换时的展示和 nft 规则生成都使用最新规则。
+/// 按指定的 IPv4 扩展范围查看单个域名的历史快照。
+/// 这里不检查当前的解析和回退开关。生成规则时应使用 [effective_sources_for_config]。
 pub fn effective_sources_view(
     state: &DynamicWhitelistDomainState,
     cidr_expand_ipv4: u8,
@@ -1093,6 +1076,54 @@ mod tests {
             current_ips_for_config(&config, &state),
             vec!["203.0.113.1", "203.0.113.2"]
         );
+    }
+
+    #[test]
+    fn cached_sources_respect_current_family_and_fallback_settings() {
+        let mut config = config_with_domain();
+        config.resolve_ipv6 = true;
+        config.cidr_expand_ipv4 = 24;
+        let state = refresh_state_with_resolver(
+            &config,
+            &DynamicWhitelistState::default(),
+            |_| {
+                Ok(vec![
+                    "203.0.113.7".parse().unwrap(),
+                    "2001:db8::7".parse().unwrap(),
+                ])
+            },
+            Utc::now(),
+        )
+        .state;
+
+        config.resolve_ipv4 = false;
+        assert_eq!(current_ips_for_config(&config, &state), vec!["2001:db8::7"]);
+        assert_eq!(
+            effective_sources_for_config(&config, &state),
+            vec!["2001:db8::7"]
+        );
+        config.resolve_ipv4 = true;
+        config.resolve_ipv6 = false;
+        assert_eq!(
+            effective_sources_for_config(&config, &state),
+            vec!["203.0.113.0/24"]
+        );
+
+        let stale = refresh_state_with_resolver(
+            &config,
+            &state,
+            |_| Err("mock dns failure".to_string()),
+            Utc::now(),
+        )
+        .state;
+        assert!(stale.domains[0].stale);
+        assert_eq!(
+            effective_sources_for_config(&config, &stale),
+            vec!["203.0.113.0/24"]
+        );
+        config.use_last_good_on_dns_failure = false;
+        assert!(current_ips_for_config(&config, &stale).is_empty());
+        assert!(effective_sources_for_config(&config, &stale).is_empty());
     }
 
     #[test]

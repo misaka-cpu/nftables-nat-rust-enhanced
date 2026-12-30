@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-/// 通知去重状态。key 形如 `r0:monthly:2026-05` / `r0:daily:2026-05-19` / `r0:total`，
+/// 通知去重状态。key 由规则标识、周期和周期值组成。旧记录使用 rN 作为规则标识，
 /// value 为通知时间戳（RFC3339）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QuotaState {
@@ -91,6 +91,7 @@ impl QuotaState {
 pub struct QuotaUsage {
     /// nft 计数器口径的规则 id（`rN`），N 为「启用规则序号」，与 nft 脚本生成一致。
     pub rule_id: String,
+    pub notify_id: String,
     /// 该规则在 `config.rules` 中的真实数组下标，供 [`apply_disable_actions`] 精确写回。
     /// 不能用 `rule_id` 的数字部分当数组下标——两者只有在没有 disabled 规则时才相等。
     pub original_index: usize,
@@ -106,10 +107,50 @@ impl QuotaUsage {
         self.limit_bytes > 0 && self.used_bytes >= self.limit_bytes
     }
 
-    /// 通知去重 key：rule_id + period + period_key
+    /// 通知按转发规则去重，防止新占用同一 rN 的规则被误判为已通知。
     pub fn notify_key(&self) -> String {
-        format!("{}:{}:{}", self.rule_id, self.period, self.period_key)
+        format!("{}:{}:{}", self.notify_id, self.period, self.period_key)
     }
+}
+
+pub struct RuleReading {
+    pub rule_id: String,
+    pub used_bytes: u64,
+    notify_id: String,
+    label: String,
+}
+
+/// 与配置下标一一对应，禁用规则和 Drop 没有可用的转发计数器。
+pub fn rule_readings(rules: &[NftCell], state: &StatsState) -> Vec<Option<RuleReading>> {
+    rules
+        .iter()
+        .zip(stats::rule_bindings(rules.iter(), state))
+        .map(|(rule, binding)| {
+            let binding = binding?;
+            let amounts = match rule.quota_period() {
+                QuotaPeriod::Daily => &state.per_rule_daily_bytes,
+                QuotaPeriod::Monthly => &state.per_rule_monthly_bytes,
+                QuotaPeriod::Total => &state.per_rule_total_bytes,
+            };
+            let used_bytes = binding
+                .previous
+                .as_ref()
+                .and_then(|id| amounts.get(id))
+                .copied()
+                .unwrap_or(0);
+            let notify_id = if state.rule_labels.is_empty() && state.rule_keys.is_empty() {
+                binding.id.clone()
+            } else {
+                binding.key
+            };
+            Some(RuleReading {
+                rule_id: binding.id,
+                used_bytes,
+                notify_id,
+                label: binding.label,
+            })
+        })
+        .collect()
 }
 
 /// 主循环调用：扫描所有规则，返回每条启用 quota 的规则当前 period 的 usage。
@@ -119,64 +160,27 @@ pub fn compute_usages(
     now: DateTime<Utc>,
 ) -> Vec<QuotaUsage> {
     let mut out = Vec::new();
-    // rule_id（`rN`）必须与 nft 脚本生成完全一致：`read_toml_config` 先 `filter(NftCell::enabled)`
-    // 过滤掉 disabled 规则，再对剩余「启用规则」（含 Drop，因为 Drop::enabled() == true）顺序编号
-    // r0,r1,…。因此这里用「启用规则序号」而不是 config.rules 数组下标，否则 disabled 规则排在
-    // 启用规则之前时，per_rule_*_bytes 的 key 会和这里查的 key 错位。
-    let mut enabled_seq = 0usize;
-    for (original_index, rule) in rules.iter().enumerate() {
-        if !rule.enabled() {
-            // 被禁用的规则不会生成 nft 规则、没有计数器，也不占用 rN 序号。
-            continue;
-        }
-        let rule_seq = enabled_seq;
-        enabled_seq += 1;
-        if matches!(rule, NftCell::Drop { .. }) {
-            // Drop 规则会占用一个 rN 序号（和 nft 生成保持对齐），但没有 quota / 流量计数。
-            continue;
-        }
-        if !rule.quota_enabled() {
-            continue;
-        }
+    for (original_index, reading) in rule_readings(rules, stats_state).into_iter().enumerate() {
+        let Some(reading) = reading else { continue };
+        let rule = &rules[original_index];
         let limit = rule.quota_bytes();
-        if limit == 0 {
+        if !rule.quota_enabled() || limit == 0 {
             continue;
         }
-        let rule_id = format!("r{rule_seq}");
         let period = rule.quota_period();
-        let (used, period_key) = match period {
-            QuotaPeriod::Daily => (
-                stats_state
-                    .per_rule_daily_bytes
-                    .get(&rule_id)
-                    .copied()
-                    .unwrap_or(0),
-                day_key(now),
-            ),
-            QuotaPeriod::Monthly => (
-                stats_state
-                    .per_rule_monthly_bytes
-                    .get(&rule_id)
-                    .copied()
-                    .unwrap_or(0),
-                month_key(now),
-            ),
-            QuotaPeriod::Total => (
-                stats_state
-                    .per_rule_total_bytes
-                    .get(&rule_id)
-                    .copied()
-                    .unwrap_or(0),
-                "total".to_string(),
-            ),
+        let period_key = match period {
+            QuotaPeriod::Daily => day_key(now),
+            QuotaPeriod::Monthly => month_key(now),
+            QuotaPeriod::Total => "total".to_string(),
         };
         out.push(QuotaUsage {
-            label: stats_state.rule_labels.get(&rule_id).cloned(),
-            rule_id,
+            label: Some(reading.label),
+            rule_id: reading.rule_id,
+            notify_id: reading.notify_id,
             original_index,
             period,
             period_key,
-            used_bytes: used,
+            used_bytes: reading.used_bytes,
             limit_bytes: limit,
         });
     }
@@ -478,6 +482,7 @@ mod tests {
         config.rules.push(rule.clone());
         let usage = QuotaUsage {
             rule_id: "r0".to_string(),
+            notify_id: "r0".to_string(),
             original_index: 0,
             label: None,
             period: QuotaPeriod::Monthly,
@@ -531,6 +536,7 @@ mod tests {
     fn telegram_message_contains_no_secrets() {
         let usage = QuotaUsage {
             rule_id: "r0".to_string(),
+            notify_id: "r0".to_string(),
             original_index: 0,
             label: Some("hk-out".to_string()),
             period: QuotaPeriod::Monthly,
@@ -671,6 +677,102 @@ mod tests {
         assert_eq!(usages[1].rule_id, "r1");
         assert_eq!(usages[1].original_index, 2);
         assert_eq!(usages[1].used_bytes, 222);
+    }
+
+    #[test]
+    fn quota_survives_apply_reorder_and_reenable() {
+        let mut rules = vec![
+            rule_with_quota(30080, 100, QuotaPeriod::Daily),
+            rule_with_quota(30081, 100, QuotaPeriod::Total),
+        ];
+        let mut state = StatsState::default();
+        let now = Utc::now();
+        let sample = |id: &str, bytes| stats::RuleCounter {
+            id: id.into(),
+            label: id.into(),
+            counter_id: format!("{id}:out"),
+            packets: 1,
+            bytes,
+        };
+        stats::bind_applied_rules(&mut state, rules.iter());
+        stats::apply_counter_snapshot(
+            &mut state,
+            &[sample("r0", 101), sample("r1", 1)],
+            &HashMap::new(),
+            now.naive_local(),
+        );
+        let first = compute_usages(&rules, &state, now);
+        assert_eq!(first[0].used_bytes, 101);
+        assert_eq!(first[1].used_bytes, 1);
+        rules[0].set_enabled(false);
+        stats::bind_applied_rules(&mut state, rules.iter());
+        stats::apply_counter_snapshot(
+            &mut state,
+            &[sample("r0", 5)],
+            &HashMap::new(),
+            now.naive_local(),
+        );
+        let second = compute_usages(&rules, &state, now);
+        assert_eq!(second[0].used_bytes, 6);
+        assert_eq!(second[0].notify_key(), first[1].notify_key());
+        assert_ne!(second[0].notify_id, first[0].notify_id);
+        rules[0].set_enabled(true);
+        rules.swap(0, 1);
+        rules.insert(0, drop_rule());
+        stats::bind_applied_rules(&mut state, rules.iter());
+        let after = compute_usages(&rules, &state, now);
+        assert_eq!(after[0].rule_id, "r1");
+        assert_eq!(after[0].used_bytes, 6);
+        assert_eq!(after[1].used_bytes, 101);
+        assert_eq!(state.per_rule_monthly_bytes["r2"], 101);
+        assert_eq!(state.monthly_total_bytes, 107);
+    }
+
+    #[test]
+    fn quota_never_guesses_between_duplicate_legacy_labels() {
+        let mut cfg = TomlConfig::from_toml_str("rules = []").unwrap();
+        cfg.rules
+            .push(rule_with_quota(30081, 100, QuotaPeriod::Monthly));
+        let mut stats = StatsState {
+            rule_labels: stats::rule_labels_from_config(&cfg),
+            ..Default::default()
+        };
+        stats
+            .rule_labels
+            .insert("r1".into(), stats.rule_labels["r0"].clone());
+        stats.per_rule_monthly_bytes.insert("r0".into(), 101);
+        stats.per_rule_monthly_bytes.insert("r1".into(), 1);
+        assert_eq!(
+            compute_usages(&cfg.rules, &stats, Utc::now())[0].used_bytes,
+            0
+        );
+        stats::bind_applied_rules(&mut stats, cfg.rules.iter());
+        assert_eq!(stats.per_rule_monthly_bytes.values().sum::<u64>(), 102);
+        assert!(!stats.per_rule_monthly_bytes.contains_key("r0"));
+    }
+
+    #[test]
+    fn quota_after_disable_keeps_the_surviving_rules_own_usage() {
+        let now = ts("2026-05-19T12:00:00Z");
+        let mut cfg = TomlConfig::from_toml_str("rules = []").unwrap();
+        cfg.rules = vec![
+            rule_with_quota(30080, 100, QuotaPeriod::Monthly),
+            rule_with_quota(30081, 100, QuotaPeriod::Monthly),
+        ];
+        let mut stats = StatsState {
+            rule_labels: stats::rule_labels_from_config(&cfg),
+            ..Default::default()
+        };
+        stats.per_rule_monthly_bytes.insert("r0".into(), 101);
+        stats.per_rule_monthly_bytes.insert("r1".into(), 1);
+        let state = QuotaState::default();
+        let decisions = check_and_decide(&cfg.rules, &stats, &cfg.quota, &state, now);
+        assert_eq!(apply_disable_actions(&mut cfg, &decisions), vec![0]);
+
+        let next = compute_usages(&cfg.rules, &stats, now);
+        assert_eq!(next[0].rule_id, "r0");
+        assert_eq!(next[0].used_bytes, 1);
+        assert!(check_and_decide(&cfg.rules, &stats, &cfg.quota, &state, now).is_empty());
     }
 
     #[test]

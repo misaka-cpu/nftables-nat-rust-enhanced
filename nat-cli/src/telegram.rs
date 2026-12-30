@@ -5,7 +5,7 @@
 //! - stderr / 错误明细统一走 [`sanitize_telegram_error`] 把 `bot_token` 脱敏
 //!
 //! CLI 侧的 Telegram 调用（菜单 → 测试通知）有独立的 `cli` 变体，在 `menu` 中实现，
-//! 不复用本模块，避免互相耦合。
+//! 与服务共用响应校验，手动测试不受定时推送的冷却限制。
 
 use log::warn;
 use nat_common::{StatsConfig, TelegramConfig, stats as traffic_stats, stats::StatsState};
@@ -35,17 +35,19 @@ pub(crate) fn maybe_send_telegram(
     match traffic_stats::send_telegram_with(telegram_config, &message, send_telegram_http) {
         Ok(()) => {
             state.last_notify_time = Some(now.format("%Y-%m-%d %H:%M:%S").to_string());
-            if let Err(e) = traffic_stats::save_state(&stats_config.data_file, state) {
-                warn!("保存 Telegram 通知时间失败: {e:?}");
-            }
+            state.last_notify_failure_time = None;
         }
         Err(e) => {
+            state.last_notify_failure_time = Some(now);
             warn!(
                 "Telegram 通知发送失败 token={} err={}",
                 traffic_stats::mask_bot_token(&telegram_config.bot_token),
                 e
             );
         }
+    }
+    if let Err(e) = traffic_stats::save_state(&stats_config.data_file, state) {
+        warn!("保存 Telegram 通知时间失败: {e:?}");
     }
 }
 
@@ -56,7 +58,7 @@ pub(crate) fn send_telegram_http(url: &str, params: &[(&str, &str)]) -> Result<(
         .map_err(|e| format!("执行 curl 失败: {e}"))
         .and_then(|output| {
             if output.status.success() {
-                Ok(())
+                check_telegram_response(&output.stdout)
             } else {
                 // bot_token 已经在 URL 里，stderr 默认不会回显请求体；但稳妥起见，
                 // 用 mask_bot_token 把任何意外出现的 token 片段脱敏后再返回给上层。
@@ -66,12 +68,37 @@ pub(crate) fn send_telegram_http(url: &str, params: &[(&str, &str)]) -> Result<(
         })
 }
 
+/// curl 在响应体末尾单独输出状态码。错误仅展示数字，避免泄露响应中的聊天内容和凭据。
+pub(crate) fn check_telegram_response(output: &[u8]) -> Result<(), String> {
+    let (body, status) = std::str::from_utf8(output)
+        .ok()
+        .and_then(|text| text.rsplit_once('\n'))
+        .ok_or("Telegram 响应格式无效")?;
+    let status = status
+        .parse::<u16>()
+        .map_err(|_| "Telegram HTTP 状态无效")?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Telegram HTTP 状态 {status}"));
+    }
+    let response: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "Telegram 响应不是有效的 JSON")?;
+    if response["ok"] == true {
+        Ok(())
+    } else if let Some(code) = response["error_code"].as_u64() {
+        Err(format!("Telegram API 错误码 {code}"))
+    } else {
+        Err("Telegram 未确认发送成功".to_string())
+    }
+}
+
 /// 构造 Telegram HTTPS 请求的 curl 命令。强制带上 --connect-timeout 与 --max-time，
 /// 防止网络挂死阻塞 nat.service 主循环。
 pub(crate) fn build_telegram_curl_command(url: &str, params: &[(&str, &str)]) -> Command {
     let mut command = Command::new("curl");
     command
         .arg("-sS")
+        .arg("--write-out")
+        .arg("\n%{http_code}")
         .arg("--connect-timeout")
         .arg(TELEGRAM_CURL_CONNECT_TIMEOUT_SECS)
         .arg("--max-time")
@@ -103,4 +130,31 @@ pub(crate) fn sanitize_telegram_error(stderr: &str, url: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_telegram_response;
+
+    #[test]
+    fn telegram_needs_http_success_and_api_confirmation() {
+        assert_eq!(check_telegram_response(b"{\"ok\":true}\n200"), Ok(()));
+        for (response, expected) in [
+            ("{\"ok\":true}\n429", "429"),
+            (
+                "{\"ok\":false,\"error_code\":400,\"description\":\"SECRET\"}\n200",
+                "400",
+            ),
+            ("{\"ok\":\"true\"}\n200", "未确认"),
+            ("{}\n200", "未确认"),
+            ("<html>SECRET</html>\n200", "JSON"),
+            ("{\"ok\":true}", "格式无效"),
+        ] {
+            let Err(error) = check_telegram_response(response.as_bytes()) else {
+                panic!("应拒绝无效响应");
+            };
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("SECRET"));
+        }
+    }
 }

@@ -2,9 +2,9 @@
 
 CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口转发、DDNS 目标、来源白名单、SNAT、Stats/quota 和安全回滚。
 
-当前稳定版为 **v0.9.1**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
+当前稳定版为 **v0.9.2**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
 
-[v0.9.1 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.1) · 统一菜单返回和编号，修复误选第一条记录和白名单草稿丢失问题。
+[v0.9.2 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.2) · 修复规则启停后的流量错位、动态白名单缓存过滤和 Telegram 发送结果误判。
 
 - release 预编译安装，普通 VPS 不用编译 Rust
 - 只管理本项目的 `self-nat` / `self-filter` 表，不 `flush ruleset`
@@ -14,14 +14,14 @@ CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口
 ## 快速安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.1 --enter-menu
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.2 --enter-menu
 ```
 
 安装后会部署 `/usr/local/bin/nat` 与 `nat.service`，保留或创建 `/etc/nat.toml` 并启动服务。常用命令：
 
 ```bash
 nat --menu                              # 进入管理菜单
-nat --version                           # 例如 nat v0.9.1
+nat --version                           # 例如 nat v0.9.2
 systemctl status nat --no-pager -l
 ```
 
@@ -194,19 +194,22 @@ file_sources = ["/var/lib/nft-auth-whitelist/allow.txt"]
 
 每行一个 IP 或 CIDR，忽略空行和以 `#` 开头的整行注释。多个文件的重复条目只计一次。文件缺失或为空时，该文件不提供来源，其他有效来源仍可生效。白名单合并后为空时不会生成对应的 DNAT 转发规则。
 
+`resolve_ipv4`、`resolve_ipv6` 和 `use_last_good_on_dns_failure` 同样约束已缓存的域名来源。关闭其中一项后，下一次生成规则就会按新设置过滤。静态和文件来源不受域名解析开关影响。
+
 启用动态白名单后，不可读的已有文件或非法条目会阻止本轮刷新，保留此前已应用的规则。文件校验先于来源模式判断，即使关闭 `access_control` 也要修正无效文件或移除对应路径。
 
 ### last-good / Stats / quota / audit
 
 - `last_good`：DDNS 解析临时失败时复用上次成功 IP，避免一次抖动让规则失效；不绕过 `egress_control` / `access_control` / `geoip`。
 - `Stats`：按 `self-filter FORWARD` 的 counter 统计每日 / 每月 / 每规则流量，`traffic_mode` 可选 `both` / `out` / `in`。
+- 规则启停或排序变化后，按类型、端口、目标、协议和地址族匹配用量。修改备注、DDNS 解析结果变化不会重置用量。菜单 1 和 8 显示配置编号，禁用规则的用量显示为 `-`。旧版标签无法唯一匹配时保留历史数据，不将其计入某条规则的配额。
 - `quota`：基于 Stats，超额后把规则 `enabled` 置 false 写回配置，由 safe apply 在下一轮移除，不直接 `nft -f`、不删规则。
 - `audit`：每条一行 JSON（`time` 为 UTC RFC3339），写入失败只 WARN；内置轻量轮转，也可交给系统 logrotate。
 
 ### 其它
 
 - `mss_clamp`：可选，对本项目转发的 TCP SYN 写 MSS，缓解隧道 / MTU 异常；默认关闭。
-- `Telegram`：关键事件通知，curl 调用带超时，失败只 WARN。
+- `Telegram`：仅 HTTP 2xx 且响应中的 `ok` 为 `true` 时确认发送成功。定时流量通知失败后至少等待 5 分钟再尝试，手动测试不受影响。配额超限通知失败会记录审计事件，不自动补发。
 - `BBR`：CLI 可开关，只改本项目 `/etc/sysctl.d/99-nat-bbr.conf`，不调用 `sysctl --system`。
 - 时间显示：CLI 默认 Asia/Shanghai 24 小时制，状态 / audit 内部存 UTC；不会自动改系统时区。
 
@@ -241,15 +244,15 @@ file_sources = ["/var/lib/nft-auth-whitelist/allow.txt"]
 不自动进菜单 / 更新到指定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.1
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.1
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.2
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.2
 ```
 
 国内机器无法访问 GitHub 时，可先把 `install.sh` 和安装文件通过可信渠道上传，再选下面一种方式。本项目不内置第三方公共 GitHub proxy，也不关闭 TLS 校验。mirror / local 都是供应链敏感路径，安装前建议 `sha256sum` 校验来源。
 
 ```bash
 # 自建 mirror（按 MIRROR_BASE/VERSION/ASSET 存放 release asset）
-bash install.sh --core-only --use-release --version v0.9.1 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
+bash install.sh --core-only --use-release --version v0.9.2 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
 
 # 离线上传 binary
 bash install.sh --core-only --local-binary /root/nat
@@ -270,7 +273,8 @@ tmp="$(mktemp -d)" && cd "$tmp" && curl -fsSL https://github.com/misaka-cpu/nfta
 
 ## 版本摘要
 
-- **v0.9.1（当前稳定版）** 统一菜单返回、重试、列表编号和危险操作确认，保留白名单草稿。
+- **v0.9.2（当前稳定版）** 规则启停后按原规则匹配流量和配额，动态白名单按当前配置读取缓存，统计通知失败后冷却 5 分钟。
+- **v0.9.1** 统一菜单返回、重试、列表编号和危险操作确认，保留白名单草稿。
 - **v0.9.0** 支持搜索和复制、批量启停、DDNS 解析状态、文件白名单和预览检查。添加规则可逐项重输，删除前自动备份。
 - **v0.8.10** 增强转发连通性测试和本机 SNAT 出口诊断。
 - **v0.8.9**：新增 per-rule `snat_ip` override，用于双出口转发。

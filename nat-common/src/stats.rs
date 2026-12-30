@@ -40,6 +40,9 @@ pub struct StatsState {
     pub per_rule_total_bytes: HashMap<String, u64>,
     #[serde(default)]
     pub rule_labels: HashMap<String, String>,
+    /// 已应用的计数器编号对应的转发规则，用于规则增删、启停后恢复各自的流量。
+    #[serde(default)]
+    pub rule_keys: HashMap<String, String>,
     #[serde(default)]
     pub rules: Vec<RuleTraffic>,
     pub last_day: String,
@@ -48,6 +51,8 @@ pub struct StatsState {
     pub last_collect_time: Option<String>,
     #[serde(default)]
     pub last_notify_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notify_failure_time: Option<NaiveDateTime>,
 }
 
 impl Default for StatsState {
@@ -61,11 +66,13 @@ impl Default for StatsState {
             per_rule_monthly_bytes: HashMap::new(),
             per_rule_total_bytes: HashMap::new(),
             rule_labels: HashMap::new(),
+            rule_keys: HashMap::new(),
             rules: Vec::new(),
             last_day: now.format("%Y-%m-%d").to_string(),
             last_month: now.format("%Y-%m").to_string(),
             last_collect_time: None,
             last_notify_time: None,
+            last_notify_failure_time: None,
         }
     }
 }
@@ -230,24 +237,28 @@ fn parse_nat_rule_comment(payload: &str) -> HashMap<String, String> {
         .collect()
 }
 
-pub fn rule_labels_from_config(config: &TomlConfig) -> HashMap<String, String> {
-    // rule_id（`rN`）必须与 nft 脚本生成一致：先过滤 disabled 规则，再对剩余「启用规则」
-    // （含 Drop，因为 Drop::enabled() == true）顺序编号。Drop 规则会占用一个序号但不产生 label。
-    // 不能先 enumerate 再 filter，否则 N 变成 config.rules 数组下标，disabled 规则在前时与
-    // nft 计数器口径（per_rule_*_bytes 的 key）错位。
-    let mut labels = HashMap::new();
-    let mut enabled_seq = 0usize;
-    for rule in &config.rules {
+/// 每条配置对应一个位置。禁用规则不参与编号，Drop 占编号但没有流量计数器。
+fn rule_counter_ids<'a>(
+    rules: impl IntoIterator<Item = &'a NftCell>,
+) -> impl Iterator<Item = Option<String>> {
+    let mut next = 0;
+    rules.into_iter().map(move |rule| {
         if !rule.enabled() {
-            continue;
+            return None;
         }
-        let rule_seq = enabled_seq;
-        enabled_seq += 1;
-        if let Some(label) = rule_to_label(rule) {
-            labels.insert(format!("r{rule_seq}"), label);
-        }
-    }
-    labels
+        let seq = next;
+        next += 1;
+        (!matches!(rule, NftCell::Drop { .. })).then(|| format!("r{seq}"))
+    })
+}
+
+pub fn rule_labels_from_config(config: &TomlConfig) -> HashMap<String, String> {
+    config
+        .rules
+        .iter()
+        .zip(rule_counter_ids(&config.rules))
+        .filter_map(|(rule, id)| Some((id?, rule_to_label(rule)?)))
+        .collect()
 }
 
 fn rule_to_label(rule: &NftCell) -> Option<String> {
@@ -294,6 +305,117 @@ fn rule_to_label(rule: &NftCell) -> Option<String> {
     }
 }
 
+pub(crate) struct RuleBinding {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    pub previous: Option<String>,
+}
+
+// 配置可能已修改，而 nft 仍在运行上一版。读配额和应用成功后的迁移共用这张映射。
+pub(crate) fn rule_bindings<'a>(
+    rules: impl Iterator<Item = &'a NftCell> + Clone,
+    state: &StatsState,
+) -> Vec<Option<RuleBinding>> {
+    // NftCell 的兼容格式只含类型、端口、目标、协议和地址族，不受备注、配额或 DDNS 解析结果影响。
+    let mut old: HashMap<_, _> = state
+        .rule_keys
+        .iter()
+        .map(|(id, key)| (key.as_str(), id))
+        .collect();
+    let mut bindings: Vec<_> = rules
+        .clone()
+        .zip(rule_counter_ids(rules))
+        .map(|(rule, id)| {
+            let id = id?;
+            let key = rule.to_string();
+            let previous = old.remove(key.as_str()).cloned().or_else(|| {
+                (state.rule_labels.is_empty() && state.rule_keys.is_empty()).then(|| id.clone())
+            });
+            Some(RuleBinding {
+                id,
+                key,
+                label: rule_to_label(rule)?,
+                previous,
+            })
+        })
+        .collect();
+
+    // v0.9.1 只有“备注: 路由”。仅迁移新旧两边都唯一的路由，避免按哈希遍历顺序误扣配额。
+    fn route(label: &str) -> &str {
+        label.rsplit(": ").next().unwrap_or(label)
+    }
+    let mut legacy = HashMap::new();
+    for (id, label) in &state.rule_labels {
+        if !state.rule_keys.contains_key(id) {
+            legacy
+                .entry(route(label))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(id));
+        }
+    }
+    if !legacy.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for binding in bindings.iter().flatten() {
+            let name = route(&binding.label);
+            if !seen.insert(name) {
+                legacy.remove(name);
+            }
+        }
+        for binding in bindings.iter_mut().flatten() {
+            if binding.previous.is_none()
+                && let Some(Some(id)) = legacy.get(route(&binding.label))
+            {
+                binding.previous = Some((*id).clone());
+            }
+        }
+    }
+    bindings
+}
+
+/// 仅在 nft 应用成功后切换编号。暂时禁用的规则保留历史用量，重新启用后按原路由恢复。
+pub fn bind_applied_rules<'a>(
+    state: &mut StatsState,
+    rules: impl Iterator<Item = &'a NftCell> + Clone,
+) {
+    let bindings = rule_bindings(rules, state);
+    let mut moved = HashMap::new();
+    for binding in bindings.iter().flatten() {
+        if let Some(old) = &binding.previous {
+            moved.insert(old.clone(), binding.id.clone());
+        }
+    }
+    for (id, label) in &state.rule_labels {
+        if !id.starts_with("saved:") && !moved.contains_key(id) {
+            let key = state.rule_keys.get(id).unwrap_or(label);
+            moved.insert(id.clone(), format!("saved:{id}:{key}"));
+        }
+    }
+    fn rekey<T>(map: &mut HashMap<String, T>, moved: &HashMap<String, String>) {
+        *map = map
+            .drain()
+            .map(|(id, value)| (moved.get(&id).cloned().unwrap_or(id), value))
+            .collect();
+    }
+    rekey(&mut state.per_rule_daily_bytes, &moved);
+    rekey(&mut state.per_rule_monthly_bytes, &moved);
+    rekey(&mut state.per_rule_total_bytes, &moved);
+    rekey(&mut state.rule_keys, &moved);
+    rekey(&mut state.rule_labels, &moved);
+    // 成功 apply 会重建 self-filter，第一段新增流量应从 0 开始计算。
+    state.last_counters.clear();
+    for binding in bindings.into_iter().flatten() {
+        for direction in ["in", "out"] {
+            state
+                .last_counters
+                .insert(format!("{}:{direction}", binding.id), Counter::default());
+        }
+        state.rule_keys.insert(binding.id.clone(), binding.key);
+        state.rule_labels.insert(binding.id, binding.label);
+    }
+    state.rules = build_rule_traffic(state);
+}
+
 fn label_with_comment(comment: &Option<String>, route: &str) -> String {
     match comment.as_ref().filter(|comment| !comment.is_empty()) {
         Some(comment) => format!("{comment}: {route}"),
@@ -309,12 +431,9 @@ pub fn load_state(path: &str) -> StatsState {
 }
 
 pub fn save_state(path: &str, state: &StatsState) -> Result<(), io::Error> {
-    if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent)?;
-    }
     let content = serde_json::to_string_pretty(state)
         .map_err(|e| io::Error::other(format!("序列化统计状态失败: {e}")))?;
-    fs::write(path, content)
+    crate::atomic::write_atomic(path, &content)
 }
 
 pub fn ensure_state_file(path: &str) -> Result<StatsState, io::Error> {
@@ -397,13 +516,13 @@ pub fn apply_counter_snapshot_with_mode(
             .per_rule_total_bytes
             .entry(rule.id.clone())
             .or_default() += delta;
-        state.rule_labels.insert(
-            rule.id.clone(),
+        // apply 之前读到的仍是旧计数器，不能用待应用的配置覆盖已有归属。
+        state.rule_labels.entry(rule.id.clone()).or_insert_with(|| {
             labels
                 .get(&rule.id)
                 .cloned()
-                .unwrap_or_else(|| rule.label.clone()),
-        );
+                .unwrap_or_else(|| rule.label.clone())
+        });
         state.last_counters.insert(
             rule.counter_id.clone(),
             Counter {
@@ -621,6 +740,13 @@ pub fn format_telegram_message_with_options(
 
 pub fn should_notify(config: &TelegramConfig, state: &StatsState, now: NaiveDateTime) -> bool {
     if !config.enabled || config.bot_token.is_empty() || config.chat_id.is_empty() {
+        return false;
+    }
+    // 统计采集和应用前的补采都可能触发推送。失败后冷却 5 分钟，时钟回拨时允许重试。
+    if let Some(failed) = state.last_notify_failure_time
+        && now >= failed
+        && now - failed < chrono::Duration::minutes(5)
+    {
         return false;
     }
     let Some(last) = &state.last_notify_time else {
@@ -857,6 +983,35 @@ comment = "https"
         assert_eq!(mask_bot_token(""), "");
         assert_eq!(mask_bot_token("abcdef"), "****");
         assert_eq!(mask_bot_token("1234567890abcdef"), "1234****cdef");
+    }
+
+    #[test]
+    fn telegram_failure_cools_down_separately_from_success_interval() {
+        let config = TelegramConfig {
+            enabled: true,
+            bot_token: "token".into(),
+            chat_id: "chat".into(),
+            notify_interval_minutes: 60,
+            ..Default::default()
+        };
+        let now =
+            NaiveDateTime::parse_from_str("2026-05-01 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let state = StatsState {
+            last_notify_time: Some("2026-04-30 23:00:00".into()),
+            last_notify_failure_time: Some(now),
+            ..Default::default()
+        };
+        let mut state: StatsState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let due = |state: &StatsState, seconds| {
+            should_notify(&config, state, now + chrono::Duration::seconds(seconds))
+        };
+        assert!(!due(&state, 299));
+        assert!(due(&state, 300));
+        state.last_notify_failure_time = None;
+        state.last_notify_time = Some("2026-05-01 00:05:00".into());
+        assert!(!due(&state, 3899));
+        assert!(due(&state, 3900));
     }
 
     #[test]

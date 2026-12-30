@@ -183,6 +183,9 @@ pub(crate) fn run_quota_check_with(
                         "delivered": send_result.is_ok(),
                     }),
                 );
+                if send_result.is_err() {
+                    continue;
+                }
             } else {
                 audit::log_event(
                     audit_config,

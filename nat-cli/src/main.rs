@@ -140,6 +140,7 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
     // v0.6.1：用稳定 FNV-1a hash 代替整 String 比较，便于日志/audit；语义与旧整字符串相等等价。
     let mut latest_script_hash: Option<u64> = None;
     let mut last_stats_collect = None;
+    let mut pending_stats_rules: Option<Vec<config::RuntimeCell>> = None;
     let mut last_ddns_refresh = None;
     let mut last_dynamic_whitelist_refresh = None;
     let mut last_short_ddns_warn: Option<u64> = None;
@@ -170,6 +171,12 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
             && let Err(e) = traffic_stats::ensure_state_file(&stats_config.data_file)
         {
             warn!("初始化统计数据文件失败，nat 主循环继续运行: {e:?}");
+        }
+        if stats_config.enabled
+            && let Some(cells) = pending_stats_rules.take()
+        {
+            // 关闭统计时应用过新规则。恢复采集时以当前计数器为基线，跳过停用期间的流量。
+            bind_applied_stats(&stats_config, &cells, false);
         }
         if should_collect_stats_at(&stats_config, last_stats_collect, loop_now)
             && collect_and_maybe_notify(&stats_config, &telegram_config, &rule_labels).is_some()
@@ -362,6 +369,11 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                 finish_refresh(result.is_ok());
                 match result {
                     Ok(()) => {
+                        if stats_config.enabled {
+                            bind_applied_stats(&stats_config, &nat_cells, true);
+                        } else {
+                            pending_stats_rules = Some(nat_cells);
+                        }
                         audit::log_event(
                             &audit_config,
                             "apply.success",
@@ -490,6 +502,24 @@ fn check_only_output_path(args: &Args) -> std::path::PathBuf {
         })
 }
 
+fn bind_applied_stats(config: &StatsConfig, cells: &[config::RuntimeCell], fresh: bool) {
+    if !config.enabled {
+        return;
+    }
+    let rules = cells.iter().filter_map(|cell| match cell {
+        config::RuntimeCell::Rule(rule) => Some(rule),
+        config::RuntimeCell::Comment(_) => None,
+    });
+    let mut state = traffic_stats::load_state(&config.data_file);
+    traffic_stats::bind_applied_rules(&mut state, rules);
+    if !fresh {
+        state.last_counters.clear();
+    }
+    if let Err(e) = traffic_stats::save_state(&config.data_file, &state) {
+        warn!("保存已应用规则的流量归属失败: {e}");
+    }
+}
+
 pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
     let runtime_config = load_runtime_config(args);
     if runtime_config.stats.enabled {
@@ -575,6 +605,7 @@ pub(crate) fn refresh_once(args: &Args) -> Result<(), io::Error> {
     finish_refresh(result.is_ok());
     match result {
         Ok(()) => {
+            bind_applied_stats(&runtime_config.stats, &nat_cells, true);
             audit::log_event(
                 &runtime_config.audit,
                 "apply.success",
@@ -2363,6 +2394,65 @@ refresh_interval_seconds = 123
         };
         let effective = access_config_with_dynamic_whitelist(&blacklist, &["5.6.7.8".to_string()]);
         assert_eq!(effective.entries, vec!["1.2.3.4"]);
+    }
+
+    #[test]
+    fn cached_sources_generate_rules_for_enabled_address_families_only() {
+        let mut cells = single_ipv4_tcp_cell();
+        cells.push(config::RuntimeCell::Rule(
+            nat_common::NftCell::try_from("SINGLE,30081,80,2001:db8::1,tcp,ipv6").unwrap(),
+        ));
+        let mut config = DynamicWhitelistConfig {
+            enabled: true,
+            resolve_ipv6: true,
+            domains: vec![nat_common::DynamicWhitelistDomainConfig {
+                name: "home".to_string(),
+                domain: "home.example.com".to_string(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let state = dynamic_whitelist::refresh_state_with_resolver(
+            &config,
+            &DynamicWhitelistState::default(),
+            |_| {
+                Ok(vec![
+                    "203.0.113.7".parse().unwrap(),
+                    "2001:db8::7".parse().unwrap(),
+                ])
+            },
+            chrono::Utc::now(),
+        )
+        .state;
+        let access = nat_common::AccessControlConfig {
+            mode: nat_common::AccessControlMode::Whitelist,
+            entries: Vec::new(),
+        };
+        let script_for = |config: &DynamicWhitelistConfig| {
+            let sources = dynamic_whitelist_effective_sources(config, &state).unwrap();
+            let effective = access_config_with_dynamic_whitelist(&access, &sources);
+            build_new_script(
+                &cells,
+                &DnsConfig::default(),
+                &effective,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &ResolutionLog::new(),
+            )
+            .unwrap()
+        };
+        let script = script_for(&config);
+        assert!(script.contains(
+            "ip6 saddr { 2001:db8::7 } tcp dport 30081 counter dnat to [2001:db8::1]:80"
+        ));
+        config.resolve_ipv6 = false;
+        let script = script_for(&config);
+        assert!(!script.contains("add rule ip6 self-nat PREROUTING"));
+        assert!(script.contains("ip saddr { 203.0.113.7 } tcp dport 30080 counter dnat"));
     }
 
     #[test]
@@ -4511,6 +4601,58 @@ state_file = "{}"
         );
         std::fs::write(&toml_path, body).unwrap();
         toml_path
+    }
+
+    #[test]
+    fn quota_check_does_not_disable_next_rule_before_or_after_apply() {
+        let dir = tempdir("quota-rebind");
+        let stats_file = dir.join("stats.json");
+        let path = write_quota_test_toml(&dir, stats_file.to_str().unwrap());
+        let args = Args {
+            toml: Some(path.to_string_lossy().into_owned()),
+            ..Args::parse_from(["nat", "--menu"])
+        };
+        let read = || TomlConfig::from_toml_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut cfg = read();
+        cfg.rules[1].set_quota_enabled(true);
+        cfg.rules[1].set_quota_bytes(100);
+        std::fs::write(&path, cfg.to_toml_string().unwrap()).unwrap();
+        let mut stats = traffic_stats::StatsState {
+            rule_labels: traffic_stats::rule_labels_from_config(&cfg),
+            ..Default::default()
+        };
+        stats.per_rule_monthly_bytes.insert("r0".into(), 101);
+        stats.per_rule_monthly_bytes.insert("r1".into(), 1);
+        traffic_stats::save_state(&cfg.stats.data_file, &stats).unwrap();
+        let check = || {
+            run_quota_check_with(
+                &args,
+                &cfg.quota,
+                &cfg.audit,
+                &cfg.stats,
+                &cfg.telegram,
+                chrono::Utc::now(),
+                &dir.join("backups"),
+            )
+        };
+        check();
+        assert!(!read().rules[0].enabled());
+        check();
+        assert!(read().rules[1].enabled());
+        let cells = parse_conf(&args).unwrap();
+        bind_applied_stats(&cfg.stats, &cells, true);
+        check();
+        assert!(read().rules[1].enabled());
+        let stats = traffic_stats::load_state(&cfg.stats.data_file);
+        assert_eq!(stats.per_rule_monthly_bytes["r0"], 1);
+        assert_eq!(stats.last_counters["r0:in"].bytes, 0);
+        bind_applied_stats(&cfg.stats, &cells, false);
+        assert!(
+            traffic_stats::load_state(&cfg.stats.data_file)
+                .last_counters
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

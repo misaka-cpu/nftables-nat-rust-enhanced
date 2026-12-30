@@ -370,9 +370,11 @@ pub(crate) fn render_rules_default_lines(
     if config.rules.is_empty() {
         lines.push("当前没有转发规则".to_string());
     } else {
+        let readings = quota::rule_readings(&config.rules, stats_state);
         for (index, rule) in config.rules.iter().enumerate() {
             let resolved = resolutions.get(index).and_then(|x| x.as_deref());
-            let rule_lines = format_rule_core_lines(index, rule, resolved, config, stats_state);
+            let rule_lines =
+                format_rule_core_lines(index, rule, resolved, config, readings[index].as_ref());
             for line in rule_lines {
                 lines.push(line);
             }
@@ -391,7 +393,7 @@ fn format_rule_core_lines(
     rule: &NftCell,
     resolved: Option<&str>,
     config: &TomlConfig,
-    stats_state: &nat_common::stats::StatsState,
+    reading: Option<&quota::RuleReading>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let status = rule_status(rule);
@@ -449,7 +451,7 @@ fn format_rule_core_lines(
 
     let mut extras: Vec<String> = Vec::new();
     extras.push(format!("access_control={}", config.access_control.mode));
-    extras.push(format!("quota={}", quota_brief(index, rule, stats_state)));
+    extras.push(format!("quota={}", quota_brief(rule, reading)));
     if let Some(label) = egress_brief(rule, resolved, config) {
         extras.push(label);
     }
@@ -470,35 +472,20 @@ fn resolved_display(target: &str, resolved: Option<&str>) -> String {
     }
 }
 
-fn quota_brief(
-    index: usize,
-    rule: &NftCell,
-    stats_state: &nat_common::stats::StatsState,
-) -> String {
+fn quota_used_text(reading: Option<&quota::RuleReading>) -> String {
+    reading
+        .map(|r| quota::format_bytes(r.used_bytes))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn quota_brief(rule: &NftCell, reading: Option<&quota::RuleReading>) -> String {
     if !rule.quota_enabled() || rule.quota_bytes() == 0 {
         return "off".to_string();
     }
     let limit = rule.quota_bytes();
-    let used = match rule.quota_period() {
-        QuotaPeriod::Daily => stats_state
-            .per_rule_daily_bytes
-            .get(&format!("r{index}"))
-            .copied()
-            .unwrap_or(0),
-        QuotaPeriod::Monthly => stats_state
-            .per_rule_monthly_bytes
-            .get(&format!("r{index}"))
-            .copied()
-            .unwrap_or(0),
-        QuotaPeriod::Total => stats_state
-            .per_rule_total_bytes
-            .get(&format!("r{index}"))
-            .copied()
-            .unwrap_or(0),
-    };
     format!(
         "{}/{} {}",
-        quota::format_bytes(used),
+        quota_used_text(reading),
         quota::format_bytes(limit),
         rule.quota_period()
     )
@@ -2700,6 +2687,7 @@ fn set_rule_quota_interactive(config_path: &str) -> Result<MenuOutcome, io::Erro
         );
     }
     let stats_state = traffic_stats::load_state(&config.stats.data_file);
+    let readings = quota::rule_readings(&config.rules, &stats_state);
     for (idx, rule) in config.rules.iter().enumerate() {
         let label = match rule {
             NftCell::Drop { .. } => "[drop]".to_string(),
@@ -2714,28 +2702,11 @@ fn set_rule_quota_interactive(config_path: &str) -> Result<MenuOutcome, io::Erro
                 rule.quota_period()
             )
         };
-        let used = match rule.quota_period() {
-            QuotaPeriod::Daily => stats_state
-                .per_rule_daily_bytes
-                .get(&format!("r{idx}"))
-                .copied()
-                .unwrap_or(0),
-            QuotaPeriod::Monthly => stats_state
-                .per_rule_monthly_bytes
-                .get(&format!("r{idx}"))
-                .copied()
-                .unwrap_or(0),
-            QuotaPeriod::Total => stats_state
-                .per_rule_total_bytes
-                .get(&format!("r{idx}"))
-                .copied()
-                .unwrap_or(0),
-        };
         println!(
             "{}) [{}] {label}  quota: {quota_str}  used: {}",
             idx + 1,
             rule_status(rule),
-            quota::format_bytes(used)
+            quota_used_text(readings[idx].as_ref())
         );
     }
     println!("0) 返回");
@@ -2807,7 +2778,8 @@ fn set_rule_quota_interactive(config_path: &str) -> Result<MenuOutcome, io::Erro
         "quota.config.update",
         AuditResult::Ok,
         serde_json::json!({
-            "rule_id": format!("r{rule_idx}"),
+            "index": rule_idx,
+            "rule_id": readings[rule_idx].as_ref().map(|reading| &reading.rule_id),
             "quota_enabled": rule.quota_enabled(),
             "quota_bytes": rule.quota_bytes(),
             "quota_period": rule.quota_period().to_string(),
@@ -2865,7 +2837,8 @@ fn show_quota_status(config_path: &str) {
         let remaining = usage.limit_bytes.saturating_sub(usage.used_bytes);
         let last_notified = quota_state.notified.get(&usage.notify_key()).cloned();
         println!(
-            "{} ({})  rule={}  period={} ({})",
+            "规则 {}  {} ({})  rule={}  period={} ({})",
+            usage.original_index + 1,
             usage.rule_id,
             usage.label.as_deref().unwrap_or("-"),
             rule_state,
@@ -3461,8 +3434,10 @@ fn dynamic_source_matches(
         else {
             continue;
         };
-        for entry in dynamic_whitelist::effective_sources_view(
-            domain_state,
+        let ips =
+            dynamic_whitelist::current_ips_for_domain(&config.dynamic_whitelist, domain_state);
+        for entry in dynamic_whitelist::expand_effective_sources(
+            &ips,
             config.dynamic_whitelist.cidr_expand_ipv4,
         ) {
             if source_entry_matches_ip(ip, &entry) {
@@ -3619,39 +3594,6 @@ fn assess_final_source_decision(
     }
 }
 
-fn dynamic_whitelist_usable_sources_for_lock_check(
-    config: &TomlConfig,
-    state: &DynamicWhitelistState,
-) -> Vec<String> {
-    if !config.dynamic_whitelist.enabled {
-        return Vec::new();
-    }
-    let mut values = std::collections::BTreeSet::new();
-    for domain_config in config
-        .dynamic_whitelist
-        .domains
-        .iter()
-        .filter(|domain| domain.enabled)
-    {
-        let Some(domain_state) =
-            state.find_domain_state(&domain_config.name, &domain_config.domain)
-        else {
-            continue;
-        };
-        let mut raw_ips = domain_state.current_ips.clone();
-        if raw_ips.is_empty() && config.dynamic_whitelist.use_last_good_on_dns_failure {
-            raw_ips = domain_state.last_good_ips.clone();
-        }
-        for source in dynamic_whitelist::expand_effective_sources(
-            &raw_ips,
-            config.dynamic_whitelist.cidr_expand_ipv4,
-        ) {
-            values.insert(source);
-        }
-    }
-    values.into_iter().collect()
-}
-
 fn whitelist_empty_lock_warning_needed(
     config: &TomlConfig,
     state: &DynamicWhitelistState,
@@ -3659,7 +3601,8 @@ fn whitelist_empty_lock_warning_needed(
 ) -> bool {
     config.access_control.entries.is_empty()
         && file_sources.is_empty()
-        && dynamic_whitelist_usable_sources_for_lock_check(config, state).is_empty()
+        && dynamic_whitelist::effective_sources_for_config(&config.dynamic_whitelist, state)
+            .is_empty()
 }
 
 fn print_whitelist_empty_lock_warning(config: &TomlConfig, state: &DynamicWhitelistState) {
@@ -3669,7 +3612,8 @@ fn print_whitelist_empty_lock_warning(config: &TomlConfig, state: &DynamicWhitel
         .iter()
         .filter(|domain| domain.enabled)
         .count();
-    let usable_sources = dynamic_whitelist_usable_sources_for_lock_check(config, state);
+    let usable_sources =
+        dynamic_whitelist::effective_sources_for_config(&config.dynamic_whitelist, state);
     println!();
     println!("警告：你正在启用 whitelist 模式，但当前没有可用来源白名单。");
     println!("这可能导致所有来源都无法访问转发入口。");
@@ -3719,7 +3663,7 @@ fn audit_whitelist_empty_override(path: &str, config: &TomlConfig, state: &Dynam
             "entries": config.access_control.entries.len(),
             "dynamic_whitelist_enabled": config.dynamic_whitelist.enabled,
             "dynamic_whitelist_enabled_domains": enabled_domains,
-            "dynamic_whitelist_usable_sources": dynamic_whitelist_usable_sources_for_lock_check(config, state).len(),
+            "dynamic_whitelist_usable_sources": dynamic_whitelist::effective_sources_for_config(&config.dynamic_whitelist, state).len(),
         }),
     );
 }
@@ -4576,22 +4520,24 @@ pub(crate) fn format_dynamic_whitelist_detail_lines(
                 }
             })
             .unwrap_or_else(|| "(empty)".to_string());
-        let effective_display = state_entry
+        let current_ips = state_entry
+            .filter(|_| domain.enabled)
             .map(|state| {
-                let sources = dynamic_whitelist::effective_sources_view(
-                    state,
-                    config.dynamic_whitelist.cidr_expand_ipv4,
-                );
-                format_cli_ip_list(&sources)
+                dynamic_whitelist::current_ips_for_domain(&config.dynamic_whitelist, state)
             })
-            .unwrap_or_else(|| "(empty)".to_string());
+            .unwrap_or_default();
+        let sources = dynamic_whitelist::expand_effective_sources(
+            &current_ips,
+            config.dynamic_whitelist.cidr_expand_ipv4,
+        );
         lines.push(format!("   raw_ips: {raw_ips_display}"));
-        lines.push(format!("   effective_sources: {effective_display}"));
+        lines.push(format!(
+            "   effective_sources: {}",
+            format_cli_ip_list(&sources)
+        ));
         lines.push(format!(
             "   current_ips: {}",
-            state_entry
-                .map(|state| format_cli_ip_list(&state.current_ips))
-                .unwrap_or_else(|| "(empty)".to_string())
+            format_cli_ip_list(&current_ips)
         ));
         lines.push(format!(
             "   last_good_ips: {}",
@@ -5636,7 +5582,7 @@ fn send_telegram_http_for_cli(url: &str, params: &[(&str, &str)]) -> Result<(), 
         .output()
         .map_err(|e| format!("执行 curl 失败: {e}"))?;
     if output.status.success() {
-        Ok(())
+        crate::telegram::check_telegram_response(&output.stdout)
     } else {
         let status = output
             .status
@@ -5645,7 +5591,7 @@ fn send_telegram_http_for_cli(url: &str, params: &[(&str, &str)]) -> Result<(), 
             .unwrap_or_else(|| "unknown".to_string());
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         Err(format!(
-            "HTTP 状态 {status}: {}",
+            "curl 退出码 {status}: {}",
             sanitize_cli_telegram_error(&stderr, url)
         ))
     }
@@ -5657,6 +5603,8 @@ fn build_cli_telegram_curl_command(url: &str, params: &[(&str, &str)]) -> Comman
     let mut command = Command::new("curl");
     command
         .arg("-sS")
+        .arg("--write-out")
+        .arg("\n%{http_code}")
         .arg("--connect-timeout")
         .arg(CLI_TELEGRAM_CURL_CONNECT_TIMEOUT_SECS)
         .arg("--max-time")
@@ -10662,6 +10610,10 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
             .collect();
         assert!(
             args.windows(2)
+                .any(|w| w[0] == "--write-out" && w[1] == "\n%{http_code}")
+        );
+        assert!(
+            args.windows(2)
                 .any(|w| w[0] == "--connect-timeout" && w[1] == "5"),
             "server-side Telegram curl 缺少 --connect-timeout 5: {args:?}"
         );
@@ -10682,6 +10634,10 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--write-out" && w[1] == "\n%{http_code}")
+        );
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "--connect-timeout" && w[1] == "5"),
@@ -10732,7 +10688,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
     fn telegram_test_failure_message_lists_timeout_and_causes() {
         // err 来自 send_telegram_http_for_cli，已经脱敏过 bot_token；这里只验证
         // CLI 输出格式符合 v0.4.3 规格（多行排错 + curl 超时数值）。
-        let lines = format_telegram_test_failure("HTTP 状态 28: 超时");
+        let lines = format_telegram_test_failure("curl 退出码 28: 超时");
         let joined = lines.join("\n");
         assert!(
             joined.contains("Telegram 测试通知发送失败"),
@@ -10752,7 +10708,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
     fn telegram_test_failure_message_does_not_leak_bot_token() {
         // 即便上游把整段 URL 透传过来，CLI 失败提示也不应把 bot_token 原文输出；
         // 验证 helper 不会主动追加 token，且对调用方传入的已脱敏字符串无副作用。
-        let masked = "HTTP 状态 28: 12****cdef".to_string();
+        let masked = "curl 退出码 28: 12****cdef".to_string();
         let lines = format_telegram_test_failure(&masked);
         let joined = lines.join("\n");
         assert!(
@@ -11080,6 +11036,30 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
         assert!(
             lines.contains("access_control=off"),
             "缺少 access_control 状态: {lines}"
+        );
+    }
+
+    #[test]
+    fn quota_after_disabled_rule_uses_enabled_sequence_in_menu() {
+        let mut cfg = sample_single_rule_config("192.0.2.10");
+        let mut first = cfg.rules[0].clone();
+        first.set_enabled(false);
+        cfg.rules.insert(0, first);
+        for rule in &mut cfg.rules {
+            rule.set_quota_enabled(true);
+            rule.set_quota_bytes(100);
+        }
+        let mut stats = StatsState::default();
+        stats.per_rule_monthly_bytes.insert("r0".into(), 31);
+        let lines = render_rules_default_lines(&cfg, &[], &stats, &LastGoodState::default());
+        let quota_lines: Vec<_> = lines.iter().filter(|s| s.contains("quota=")).collect();
+        assert!(
+            quota_lines[0].contains("quota=-/100 B monthly"),
+            "{lines:?}"
+        );
+        assert!(
+            quota_lines[1].contains("quota=31 B/100 B monthly"),
+            "{lines:?}"
         );
     }
 
@@ -12238,6 +12218,33 @@ HTTP/2 200
         let state = dynamic_state_with_home(&["203.0.113.10"], &["203.0.113.10"]);
         let lines = query_lines(&cfg, &state, "2001:db8::1");
         assert!(lines.contains("当前动态 IP: 不适用 / 未启用 IPv6 dynamic whitelist"));
+    }
+
+    #[test]
+    fn cached_sources_match_query_and_empty_guard_after_config_changes() {
+        let mut cfg = source_query_config(AccessControlMode::Whitelist, &[], true, 32);
+        let ip = "2001:db8::7";
+        let mut state = dynamic_state_with_home(&[ip], &[ip]);
+        state.domains[0].ipv6 = true;
+
+        assert!(whitelist_empty_lock_warning_needed(&cfg, &state, &[]));
+        assert!(query_lines(&cfg, &state, ip).contains("允许：否"));
+        cfg.dynamic_whitelist.resolve_ipv6 = true;
+        assert!(!whitelist_empty_lock_warning_needed(&cfg, &state, &[]));
+        assert!(query_lines(&cfg, &state, ip).contains("允许：是"));
+
+        state.domains[0].stale = true;
+        cfg.dynamic_whitelist.use_last_good_on_dns_failure = false;
+        assert!(whitelist_empty_lock_warning_needed(&cfg, &state, &[]));
+        assert!(query_lines(&cfg, &state, ip).contains("允许：否"));
+        let detail = format_dynamic_whitelist_detail_lines(&cfg, &state).join("\n");
+        assert!(detail.contains("current_ips: (empty)"));
+        assert!(detail.contains("effective_sources: (empty)"));
+        assert!(detail.contains("last_good_ips: 2001:db8::7"));
+
+        cfg.dynamic_whitelist.use_last_good_on_dns_failure = true;
+        state.domains[0].current_ips.clear();
+        assert!(whitelist_empty_lock_warning_needed(&cfg, &state, &[]));
     }
 
     #[test]
