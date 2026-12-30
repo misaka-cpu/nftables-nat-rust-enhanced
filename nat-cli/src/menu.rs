@@ -44,19 +44,30 @@ pub fn run_menu(config_path: Option<&str>) -> Result<(), Box<dyn std::error::Err
         if is_menu_refresh_command(&choice) || choice.trim().is_empty() {
             continue;
         }
-        if matches!(choice.trim(), "0" | "q" | "quit" | "exit") {
+        if matches!(choice.trim(), "0" | "q" | "Q" | "quit" | "exit") {
             break;
         }
         let mut should_wait = true;
+        let mut finish = |result: io::Result<MenuOutcome>| {
+            should_wait = !matches!(result, Ok(MenuOutcome::Cancelled));
+            result.map(|_| ()).map_err(Into::into)
+        };
         let result: Result<(), Box<dyn std::error::Error>> = match choice.trim() {
             "1" => {
                 should_wait = false;
                 show_rules(config_path).map_err(Into::into)
             }
-            "2" => add_single_interactive(config_path).map_err(Into::into),
-            "3" => add_range_interactive(config_path).map_err(Into::into),
-            "4" => edit_rule_interactive(config_path).map_err(Into::into),
-            "5" => delete_rule_interactive(config_path).map_err(Into::into),
+            "2" | "3" => {
+                println!("0) 返回主菜单（输入 0 或 q 放弃本次添加）");
+                let result = if choice.trim() == "2" {
+                    add_single_interactive(config_path)
+                } else {
+                    add_range_interactive(config_path)
+                };
+                finish(result)
+            }
+            "4" => finish(edit_rule_interactive(config_path)),
+            "5" => finish(delete_rule_interactive(config_path)),
             "6" => {
                 let result = toggle_rule_interactive(config_path);
                 should_wait = result.is_err();
@@ -67,9 +78,10 @@ pub fn run_menu(config_path: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 should_wait = false;
                 stats_menu(config_path).map_err(Into::into)
             }
-            "9" => {
-                refresh_ddns_interactive(config_path, &mut last_manual_refresh).map_err(Into::into)
-            }
+            "9" => finish(refresh_ddns_interactive(
+                config_path,
+                &mut last_manual_refresh,
+            )),
             "10" => match backup_config(config_path) {
                 Ok(backup) => {
                     audit_cli(
@@ -83,7 +95,7 @@ pub fn run_menu(config_path: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 }
                 Err(e) => Err(e.into()),
             },
-            "11" => restore_config_interactive(config_path).map_err(Into::into),
+            "11" => finish(restore_config_interactive(config_path)),
             "12" => {
                 should_wait = false;
                 access_control_menu(config_path).map_err(Into::into)
@@ -143,6 +155,7 @@ pub fn run_menu(config_path: Option<&str>) -> Result<(), Box<dyn std::error::Err
         };
         if let Err(e) = result {
             println!("操作失败: {e}");
+            should_wait = true;
         }
         if should_wait {
             wait_enter_to_continue()?;
@@ -208,6 +221,7 @@ fn print_menu() {
 22) 搜索 / 复制转发规则
 23) 批量启用 / 禁用转发规则
 0) 退出
+子菜单中 0 返回，q 取消。可填 0 的设置以输入提示为准。
 ===================================="#,
         title = main_menu_title(),
     );
@@ -311,7 +325,7 @@ fn show_rules(path: &str) -> Result<(), io::Error> {
         let choice = prompt("> ")?;
         match choice.trim() {
             "" => return Ok(()),
-            "0" => return Ok(()),
+            value if is_cancel(value) => return Ok(()),
             value if is_menu_refresh_command(value) => return Ok(()),
             "d" | "D" => {
                 println!();
@@ -381,6 +395,7 @@ fn format_rule_core_lines(
 ) -> Vec<String> {
     let mut out = Vec::new();
     let status = rule_status(rule);
+    let number = index + 1;
     match rule {
         NftCell::Single {
             sport,
@@ -392,7 +407,7 @@ fn format_rule_core_lines(
         } => {
             let resolved_str = resolved_display(domain, resolved);
             out.push(format!(
-                "{index}) [{status}] type=single sport={sport} target={domain} (resolved={resolved_str}) dport={dport} protocol={protocol} ip_version={ip_version} snat_ip={}",
+                "{number}) [{status}] type=single sport={sport} target={domain} (resolved={resolved_str}) dport={dport} protocol={protocol} ip_version={ip_version} snat_ip={}",
                 snat_ip_display(rule)
             ));
         }
@@ -406,7 +421,7 @@ fn format_rule_core_lines(
         } => {
             let resolved_str = resolved_display(domain, resolved);
             out.push(format!(
-                "{index}) [{status}] type=range sport={port_start}-{port_end} target={domain} (resolved={resolved_str}) dport={port_start}-{port_end} protocol={protocol} ip_version={ip_version} snat_ip={}",
+                "{number}) [{status}] type=range sport={port_start}-{port_end} target={domain} (resolved={resolved_str}) dport={port_start}-{port_end} protocol={protocol} ip_version={ip_version} snat_ip={}",
                 snat_ip_display(rule)
             ));
         }
@@ -422,12 +437,12 @@ fn format_rule_core_lines(
                 .map(|end| format!("{src_port}-{end}"))
                 .unwrap_or_else(|| src_port.to_string());
             out.push(format!(
-                "{index}) [{status}] type=redirect sport={sport} target=localhost dport={dst_port} protocol={protocol} ip_version={ip_version}"
+                "{number}) [{status}] type=redirect sport={sport} target=localhost dport={dst_port} protocol={protocol} ip_version={ip_version}"
             ));
         }
         NftCell::Drop { comment, .. } => {
             let c = comment.as_deref().unwrap_or("-");
-            out.push(format!("{index}) [{status}] type=drop comment={c}"));
+            out.push(format!("{number}) [{status}] type=drop comment={c}"));
             return out;
         }
     }
@@ -579,23 +594,97 @@ pub(crate) fn last_good_summary(config: &TomlConfig, state: &LastGoodState) -> S
     )
 }
 
-fn prompt_rule_field<T>(label: &str, parse: impl Fn(&str) -> io::Result<T>) -> io::Result<T> {
+fn is_cancel(value: &str) -> bool {
+    matches!(value.trim(), "0" | "q" | "Q")
+}
+
+fn read_new_rule_line(
+    label: &str,
+    read: impl FnOnce(&str) -> io::Result<String>,
+) -> io::Result<Option<String>> {
+    let value = read(label)?;
+    Ok((!is_cancel(&value)).then_some(value))
+}
+
+fn prompt_field<T>(label: &str, parse: impl Fn(&str) -> io::Result<T>) -> io::Result<Option<T>> {
+    prompt_checked(label, false, prompt, parse)
+}
+
+fn prompt_allow_zero<T>(
+    label: &str,
+    parse: impl Fn(&str) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    prompt_checked(label, true, prompt, parse)
+}
+
+fn prompt_checked<T>(
+    label: &str,
+    allow_zero: bool,
+    mut read: impl FnMut(&str) -> io::Result<String>,
+    parse: impl Fn(&str) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let hint = if allow_zero {
+        "q 取消，0 为有效值"
+    } else {
+        "0 返回，q 取消"
+    };
+    let label = format!("[{hint}] {label}");
     loop {
-        let value = prompt(label)?;
+        let value = match read(&label) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            result => result?,
+        };
+        if is_cancel(&value) && !(allow_zero && value.trim() == "0") {
+            return Ok(None);
+        }
         match parse(&value) {
-            Ok(parsed) => return Ok(parsed),
+            Ok(parsed) => return Ok(Some(parsed)),
             Err(e) => println!("输入无效：{e}。请重新输入。"),
         }
     }
 }
 
-fn add_single_interactive(path: &str) -> Result<(), io::Error> {
-    let sport = prompt_rule_field("监听端口 sport: ", parse_port)?;
-    let domain = prompt_rule_field("目标地址 domain: ", validate_target_address)?;
-    let dport = prompt_rule_field("目标端口 dport: ", parse_port)?;
-    let protocol = prompt_rule_field("协议 tcp/udp/all [tcp]: ", parse_protocol)?;
-    let ip_version = prompt_rule_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?;
-    let extras = prompt_new_rule_extras(ip_version, prompt)?;
+// 仅在菜单边界把 1 起编号转成数组下标，不改内部规则 ID。
+fn prompt_index(label: &str, len: usize) -> io::Result<Option<usize>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    prompt_field(label, |value| {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let number = parse_index(value)?;
+        if !(1..=len).contains(&number) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("编号必须在 1 到 {len} 之间"),
+            ));
+        }
+        Ok(Some(number - 1))
+    })
+    .map(Option::flatten)
+}
+
+fn add_single_interactive(path: &str) -> io::Result<MenuOutcome> {
+    let Some(sport) = prompt_field("监听端口 sport: ", parse_port)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(domain) = prompt_field("目标地址 domain: ", validate_target_address)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(dport) = prompt_field("目标端口 dport: ", parse_port)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(protocol) = prompt_field("协议 tcp/udp/all [tcp]: ", parse_protocol)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(ip_version) = prompt_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(extras) = prompt_new_rule_extras(ip_version, prompt)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
 
     let conflict_override = match confirm_port_conflict_override_interactive(sport, sport)? {
         PortConflictAction::Proceed {
@@ -607,10 +696,7 @@ fn add_single_interactive(path: &str) -> Result<(), io::Error> {
             }
             override_conflicts
         }
-        PortConflictAction::Cancel => {
-            println!("已取消添加规则。");
-            return Ok(());
-        }
+        PortConflictAction::Cancel => return Ok(MenuOutcome::Cancelled),
     };
 
     let mut config = load_toml_config(path)?;
@@ -640,11 +726,11 @@ fn add_single_interactive(path: &str) -> Result<(), io::Error> {
     );
     println!("已添加规则。");
     print_config_saved_hint(path, "rule.add.single");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn add_range_interactive(path: &str) -> Result<(), io::Error> {
-    let port_start = prompt_rule_field("监听起始端口 port_start: ", |value| {
+fn add_range_interactive(path: &str) -> io::Result<MenuOutcome> {
+    let Some(port_start) = prompt_field("监听起始端口 port_start: ", |value| {
         let start = parse_port(value)?;
         if start == u16::MAX {
             return Err(io::Error::new(
@@ -653,8 +739,11 @@ fn add_range_interactive(path: &str) -> Result<(), io::Error> {
             ));
         }
         Ok(start)
-    })?;
-    let port_end = prompt_rule_field("监听结束端口 port_end: ", |value| {
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(port_end) = prompt_field("监听结束端口 port_end: ", |value| {
         let end = parse_port(value)?;
         if end <= port_start {
             return Err(io::Error::new(
@@ -663,11 +752,23 @@ fn add_range_interactive(path: &str) -> Result<(), io::Error> {
             ));
         }
         Ok(end)
-    })?;
-    let domain = prompt_rule_field("目标地址 domain: ", validate_target_address)?;
-    let protocol = prompt_rule_field("协议 tcp/udp/all [tcp]: ", parse_protocol)?;
-    let ip_version = prompt_rule_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?;
-    let extras = prompt_new_rule_extras(ip_version, prompt)?;
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(domain) = prompt_field("目标地址 domain: ", validate_target_address)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(protocol) = prompt_field("协议 tcp/udp/all [tcp]: ", parse_protocol)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(ip_version) = prompt_field("IP 版本 ipv4/ipv6/all [ipv4]: ", parse_ip_version)?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(extras) = prompt_new_rule_extras(ip_version, prompt)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
 
     let conflict_override = match confirm_port_conflict_override_interactive(port_start, port_end)?
     {
@@ -680,10 +781,7 @@ fn add_range_interactive(path: &str) -> Result<(), io::Error> {
             }
             override_conflicts
         }
-        PortConflictAction::Cancel => {
-            println!("已取消添加端口段规则。");
-            return Ok(());
-        }
+        PortConflictAction::Cancel => return Ok(MenuOutcome::Cancelled),
     };
 
     let mut config = load_toml_config(path)?;
@@ -713,7 +811,7 @@ fn add_range_interactive(path: &str) -> Result<(), io::Error> {
     );
     println!("已添加端口段规则。当前模型会转发到目标同端口段。");
     print_config_saved_hint(path, "rule.add.range");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1066,11 +1164,11 @@ pub(crate) enum RuleEditConfirmation {
     Cancel,
 }
 
-fn edit_rule_interactive(path: &str) -> Result<(), io::Error> {
+fn edit_rule_interactive(path: &str) -> io::Result<MenuOutcome> {
     let config = load_toml_config(path)?;
     if config.rules.is_empty() {
         println!("当前没有可编辑规则。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
 
     println!("当前规则：");
@@ -1084,19 +1182,14 @@ fn edit_rule_interactive(path: &str) -> Result<(), io::Error> {
     }
     println!("0) 返回");
 
-    let Some(raw_index) = prompt_rule_edit_line("请选择要编辑的规则编号: ")? else {
-        println!("输入结束，已取消编辑。");
-        return Ok(());
+    let Some(index) = prompt_index("请选择要编辑的规则编号: ", config.rules.len())?
+    else {
+        return Ok(MenuOutcome::Cancelled);
     };
-    let index = parse_index(&raw_index)?;
-    if index == 0 {
-        println!("已取消编辑。");
-        return Ok(());
-    }
-    edit_rule_at(path, config, index - 1)
+    edit_rule_at(path, config, index)
 }
 
-fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result<(), io::Error> {
+fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> io::Result<MenuOutcome> {
     let Some(original) = config.rules.get(rule_index).cloned() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1105,7 +1198,7 @@ fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result
     };
     if matches!(original, NftCell::Drop { .. }) {
         println!("Drop 规则当前不支持在编辑器中修改，请通过对应专用菜单或重新添加规则处理。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
 
     println!("当前规则完整摘要：");
@@ -1117,12 +1210,11 @@ fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result
     }
 
     let Some(patch) = prompt_rule_edit_patch(&original)? else {
-        println!("已取消编辑，未保存配置。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     };
     if patch.is_empty() {
         println!("未检测到修改，未保存配置。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
 
     let edited = build_edited_rule(&original, &patch)
@@ -1130,7 +1222,7 @@ fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result
     let changed = changed_fields(&original, &edited);
     if changed.is_empty() {
         println!("未检测到修改，未保存配置。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
 
     validate_rule_edit_conflicts(&config, rule_index, &edited)
@@ -1152,8 +1244,7 @@ fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result
                     override_conflicts
                 }
                 PortConflictAction::Cancel => {
-                    println!("已取消编辑，未保存配置。");
-                    return Ok(());
+                    return Ok(MenuOutcome::Cancelled);
                 }
             }
         } else {
@@ -1168,12 +1259,10 @@ fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result
         println!("{line}");
     }
     let Some(confirm) = prompt_rule_edit_line("确认保存本次修改？[y/N] ")? else {
-        println!("输入结束，已取消编辑。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     };
     if rule_edit_confirmation_from_answer(&confirm) != RuleEditConfirmation::Save {
-        println!("已取消编辑，未保存配置。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     }
 
     apply_rule_edit_to_config(&mut config, rule_index, edited.clone())
@@ -1205,10 +1294,11 @@ fn edit_rule_at(path: &str, mut config: TomlConfig, rule_index: usize) -> Result
     for line in rule_edit_post_save_messages(&config, rule_index) {
         println!("{line}");
     }
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn prompt_rule_edit_patch(rule: &NftCell) -> Result<Option<RuleEditPatch>, io::Error> {
+    println!("任意一步输入 0 返回或 q 取消，未保存的修改将放弃。");
     let mut patch = RuleEditPatch::default();
 
     if let Some(current) = editable_sport(rule) {
@@ -1306,12 +1396,25 @@ fn prompt_rule_edit_patch(rule: &NftCell) -> Result<Option<RuleEditPatch>, io::E
             print_snat_ip_hint();
             match prompt_rule_edit_yes_no("是否修改？[y/N] ")? {
                 Some(true) => {
-                    let Some(raw) =
-                        prompt_rule_edit_line("新的 SNAT 出口 IP snat_ip（留空清空/默认）: ")?
+                    let Some(snat_ip) = prompt_field(
+                        "新的 SNAT 出口 IP snat_ip（留空清空/默认）: ",
+                        |value| {
+                            let ip = parse_optional_snat_ip(value)?;
+                            if ip.is_some()
+                                && rule_ingress(rule)
+                                    .is_some_and(|ingress| ingress.ip_version != IpVersion::V4)
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "仅 IPv4 规则支持固定出口",
+                                ));
+                            }
+                            Ok(ip)
+                        },
+                    )?
                     else {
                         return Ok(None);
                     };
-                    let snat_ip = parse_optional_snat_ip(&raw)?;
                     patch.snat_ip = Some(snat_ip);
                 }
                 Some(false) => {}
@@ -1435,7 +1538,6 @@ fn prompt_rule_edit_yes_no(label: &str) -> Result<Option<bool>, io::Error> {
         match raw.trim() {
             "" | "n" | "N" => return Ok(Some(false)),
             "y" | "Y" => return Ok(Some(true)),
-            "q" | "Q" | "0" => return Ok(None),
             _ => println!("请输入 y 或 n；输入 q / 0 可取消编辑。"),
         }
     }
@@ -1449,7 +1551,7 @@ pub(crate) fn prompt_result_to_rule_edit_input(
     result: Result<String, io::Error>,
 ) -> Result<Option<String>, io::Error> {
     match result {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => Ok((!is_cancel(&value)).then_some(value)),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(e) => Err(e),
     }
@@ -2137,30 +2239,36 @@ fn prune_last_good_cache_after_rule_edit(path: &str, config: &TomlConfig) {
     }
 }
 
-fn delete_rule_interactive(path: &str) -> Result<(), io::Error> {
+fn delete_rule_interactive(path: &str) -> io::Result<MenuOutcome> {
     let config = load_toml_config(path)?;
     if config.rules.is_empty() {
         println!("当前没有可删除规则");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     for (index, rule) in config.rules.iter().enumerate() {
-        println!("{index}) {}", format_rule(rule));
+        println!("{}) {}", index + 1, format_rule(rule));
     }
-    let index = parse_index(&prompt("请输入要删除的规则 index: ")?)?;
+    let Some(index) = prompt_index("请输入要删除的规则编号: ", config.rules.len())?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     delete_rule_at(path, config, index)
 }
 
-fn delete_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<(), io::Error> {
+fn delete_rule_at(path: &str, mut config: TomlConfig, index: usize) -> io::Result<MenuOutcome> {
     if index >= config.rules.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "规则 index 超出范围",
         ));
     }
-    let confirm = prompt("危险操作：确认删除该规则? [y/N]: ")?;
-    if !matches!(confirm.as_str(), "y" | "Y") {
-        println!("已取消删除");
-        return Ok(());
+    println!(
+        "将删除规则 {}：{}",
+        index + 1,
+        format_rule(&config.rules[index])
+    );
+    if !confirm("危险操作：确认删除该规则? [y/N]: ")? {
+        return Ok(MenuOutcome::Cancelled);
     }
     delete_rule(&mut config, index).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     save_toml_config(path, &config, "rule.delete")?;
@@ -2173,7 +2281,7 @@ fn delete_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<()
     );
     println!("已删除规则。");
     print_config_saved_hint(path, "rule.delete");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn prune_last_good_cache_after_rule_delete(path: &str, config: &TomlConfig) {
@@ -2349,16 +2457,15 @@ pub(crate) fn format_non_nft_save_hint_lines(path: &str, reason: &str) -> Vec<St
 fn refresh_ddns_interactive(
     path: &str,
     last_manual_refresh: &mut Option<chrono::DateTime<Local>>,
-) -> Result<(), io::Error> {
+) -> io::Result<MenuOutcome> {
     let config = load_toml_config(path)?;
     show_ddns_status(&config.ddns, *last_manual_refresh);
     for line in target_ddns_status(&config) {
         println!("{line}");
     }
-    let confirm = prompt("手动刷新会重新解析域名并通过安全应用流程执行 nft。确认继续? [y/N]: ")?;
-    if !matches!(confirm.as_str(), "y" | "Y") {
-        println!("已取消手动刷新");
-        return Ok(());
+    if !confirm("手动刷新会重新解析域名并通过安全应用流程执行 nft。确认继续? [y/N]: ")?
+    {
+        return Ok(MenuOutcome::Cancelled);
     }
     let args = Args {
         menu: false,
@@ -2385,7 +2492,7 @@ fn refresh_ddns_interactive(
     for line in target_ddns_status(&config) {
         println!("{line}");
     }
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn show_ddns_status(config: &DdnsConfig, last_manual_refresh: Option<chrono::DateTime<Local>>) {
@@ -2537,16 +2644,17 @@ Stats 流量统计
                 show_quota_status(config_path);
                 wait_enter_to_return()?;
             }
-            "5" => {
-                reset_stats(config_path, true, false)?;
+            "5" | "6" => {
+                let daily = choice.trim() == "5";
+                let period = if daily { "今日" } else { "本月" };
+                if !confirm(&format!("确认重置{period}统计？[y/N]: "))? {
+                    continue;
+                }
+                reset_stats(config_path, daily, !daily)?;
                 wait_enter_to_return()?;
             }
-            "6" => {
-                reset_stats(config_path, false, true)?;
-                wait_enter_to_return()?;
-            }
-            "0" | "q" | "quit" | "exit" => break,
-            value if is_menu_refresh_command(value) => break,
+            "quit" | "exit" => break,
+            value if is_cancel(value) || is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
@@ -2567,18 +2675,11 @@ fn switch_traffic_mode(config_path: &str) -> Result<bool, io::Error> {
 3) in 仅 target -> VPS -> client
 0) 取消"#
     );
-    let choice = prompt("请选择 [0/1/2/3]: ")?;
-    let mode = match choice.trim() {
-        "1" => TrafficMode::Both,
-        "2" => TrafficMode::Out,
-        "3" => TrafficMode::In,
-        "0" | "" => return Ok(false),
-        _ => {
-            println!("未知选项: {}", choice.trim());
-            return Ok(true);
-        }
+    let modes = [TrafficMode::Both, TrafficMode::Out, TrafficMode::In];
+    let Some(index) = prompt_index("请选择 [0/1/2/3]: ", modes.len())? else {
+        return Ok(false);
     };
-    config.stats.traffic_mode = mode;
+    config.stats.traffic_mode = modes[index];
     save_toml_config(config_path, &config, "stats.mode.update")?;
     println!("已保存统计口径到 {config_path}。");
     println!("后续新增流量将按新口径累计；历史 daily/monthly 不会自动重算。");
@@ -2638,18 +2739,9 @@ fn set_rule_quota_interactive(config_path: &str) -> Result<MenuOutcome, io::Erro
         );
     }
     println!("0) 返回");
-    let index = parse_index(&prompt("请选择规则编号: ")?)?;
-    if index == 0 {
-        // 用户主动选择「返回」：上层不应再等一次 Enter
+    let Some(rule_idx) = prompt_index("请选择规则编号: ", config.rules.len())? else {
         return Ok(MenuOutcome::Cancelled);
-    }
-    let rule_idx = index - 1;
-    if rule_idx >= config.rules.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "规则编号超出范围",
-        ));
-    }
+    };
     if matches!(config.rules[rule_idx], NftCell::Drop { .. }) {
         println!("Drop 规则不支持 quota。");
         return Ok(MenuOutcome::Done);
@@ -2662,43 +2754,50 @@ fn set_rule_quota_interactive(config_path: &str) -> Result<MenuOutcome, io::Erro
 4) 设置周期 daily/monthly/total
 0) 返回"#
     );
-    let action = prompt("请选择: ")?;
-    match action.trim() {
-        "1" => {
+    let Some(action) = prompt_index("请选择: ", 4)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    match action {
+        0 => {
             if config.rules[rule_idx].quota_bytes() == 0 {
                 println!("警告：当前 quota_bytes=0，请先在 3) 设置配额大小。");
             }
             config.rules[rule_idx].set_quota_enabled(true);
         }
-        "2" => {
-            config.rules[rule_idx].set_quota_enabled(false);
-        }
-        "3" => {
-            let raw = prompt("请输入配额，例如 100GB / 1TB / 500MiB / 107374182400: ")?;
-            let bytes = quota::parse_quota_bytes(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        1 => config.rules[rule_idx].set_quota_enabled(false),
+        2 => {
+            let Some(bytes) = prompt_allow_zero(
+                "请输入配额，例如 100GB / 1TB / 500MiB / 107374182400（0 表示不限流量）: ",
+                |raw| {
+                    quota::parse_quota_bytes(raw)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+                },
+            )?
+            else {
+                return Ok(MenuOutcome::Cancelled);
+            };
+            if bytes == 0 && !confirm("配额为 0 时不会限制流量，确认设为 0？[y/N]: ")?
+            {
+                return Ok(MenuOutcome::Cancelled);
+            }
             config.rules[rule_idx].set_quota_bytes(bytes);
         }
-        "4" => {
-            let raw = prompt("请输入周期 [daily/monthly/total]: ")?;
-            let period = match raw.trim().to_lowercase().as_str() {
-                "daily" => QuotaPeriod::Daily,
-                "monthly" => QuotaPeriod::Monthly,
-                "total" => QuotaPeriod::Total,
-                other => {
-                    return Err(io::Error::new(
+        _ => {
+            let Some(period) = prompt_field("请输入周期 [daily/monthly/total]: ", |raw| {
+                match raw.to_ascii_lowercase().as_str() {
+                    "daily" => Ok(QuotaPeriod::Daily),
+                    "monthly" => Ok(QuotaPeriod::Monthly),
+                    "total" => Ok(QuotaPeriod::Total),
+                    _ => Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("未知周期: {other}"),
-                    ));
+                        "周期必须是 daily、monthly 或 total",
+                    )),
                 }
+            })?
+            else {
+                return Ok(MenuOutcome::Cancelled);
             };
             config.rules[rule_idx].set_quota_period(period);
-        }
-        // 用户主动选择「返回」：上层不应再等一次 Enter
-        "0" => return Ok(MenuOutcome::Cancelled),
-        _ => {
-            println!("未知选项: {}", action.trim());
-            return Ok(MenuOutcome::Done);
         }
     }
     save_toml_config(config_path, &config, "quota.config.update")?;
@@ -2897,6 +2996,12 @@ fn has_out_without_in(state: &traffic_stats::StatsState) -> bool {
 
 // v0.6.1：restore_config_interactive 已搬到 `menu/backup.rs`。
 
+fn reload_with_access_draft(path: &str, draft: &TomlConfig) -> io::Result<TomlConfig> {
+    let mut saved = load_toml_config(path)?;
+    saved.access_control = draft.access_control.clone();
+    Ok(saved)
+}
+
 fn access_control_menu(path: &str) -> Result<(), io::Error> {
     let mut config = load_toml_config(path)?;
     loop {
@@ -2961,51 +3066,65 @@ fn access_control_menu(path: &str) -> Result<(), io::Error> {
                             println!("访问控制模式已设为 whitelist。");
                         }
                         WhitelistModeApplyResult::CancelledByEmptyWarning => {
-                            println!("已取消切换到 whitelist。");
+                            continue;
                         }
                     }
                 } else if confirm("确认切换到 whitelist? [y/N]: ")? {
                     config.access_control.mode = AccessControlMode::Whitelist;
                     println!("访问控制模式已设为 whitelist。");
+                } else {
+                    continue;
                 }
                 wait_enter_to_return()?;
             }
             "4" => {
                 println!("黑名单只阻断本项目转发端口，不影响 SSH。");
-                if confirm("确认切换到 blacklist? [y/N]: ")? {
-                    config.access_control.mode = AccessControlMode::Blacklist;
+                if !confirm("确认切换到 blacklist? [y/N]: ")? {
+                    continue;
                 }
+                config.access_control.mode = AccessControlMode::Blacklist;
+                println!("访问控制模式已设为 blacklist。");
                 wait_enter_to_return()?;
             }
             "5" => {
-                let entry = prompt("请输入 IP/CIDR: ")?;
-                validate_access_entry(&entry)?;
+                let Some(entry) = prompt_field("请输入 IP/CIDR: ", |value| {
+                    validate_access_entry(value)?;
+                    Ok(value.to_string())
+                })?
+                else {
+                    continue;
+                };
                 add_access_entry(&mut config, entry);
                 println!("entry 已加入待保存配置。");
                 wait_enter_to_return()?;
             }
             "6" => {
-                delete_access_entry_interactive(&mut config)?;
-                wait_enter_to_return()?;
+                if delete_access_entry_interactive(&mut config)? == MenuOutcome::Done {
+                    wait_enter_to_return()?;
+                }
             }
             "7" => {
-                if confirm("确认清空 entries? [y/N]: ")? {
-                    clear_access_entries(&mut config);
+                if !confirm("确认清空 entries? [y/N]: ")? {
+                    continue;
                 }
+                clear_access_entries(&mut config);
+                println!("已清空静态条目，选择 12 保存。");
                 wait_enter_to_return()?;
             }
             "8" => {
                 dynamic_whitelist_menu(path)?;
-                config = load_toml_config(path)?;
+                // 动态白名单单独保存，静态模式和条目仍是待保存的草稿。
+                config = reload_with_access_draft(path, &config)?;
             }
             "9" => {
-                query_source_ip_match_interactive(&config)?;
-                wait_enter_to_return()?;
+                if query_source_ip_match_interactive(&config)? == MenuOutcome::Done {
+                    wait_enter_to_return()?;
+                }
             }
             "10" => {
-                detect_ssh_source_interactive(path)?;
-                config = load_toml_config(path)?;
-                wait_enter_to_return()?;
+                if detect_ssh_source_interactive(path, &mut config)? == MenuOutcome::Done {
+                    wait_enter_to_return()?;
+                }
             }
             "11" => {
                 for line in format_source_policy_detail_lines(&config) {
@@ -3018,6 +3137,7 @@ fn access_control_menu(path: &str) -> Result<(), io::Error> {
                     .access_control
                     .validate()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                config = reload_with_access_draft(path, &config)?;
                 save_toml_config(path, &config, "access_control.update")?;
                 audit_cli(
                     path,
@@ -3032,7 +3152,7 @@ fn access_control_menu(path: &str) -> Result<(), io::Error> {
                 print_config_saved_hint(path, "access_control.update");
                 wait_enter_to_return()?;
             }
-            "0" => break,
+            value if is_cancel(value) => break,
             value if is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
@@ -3138,10 +3258,17 @@ pub(crate) fn format_access_control_brief_lines_with_state(
     lines
 }
 
-fn query_source_ip_match_interactive(config: &TomlConfig) -> Result<(), io::Error> {
-    let input = prompt("请输入来源 IP: ")?;
+fn query_source_ip_match_interactive(config: &TomlConfig) -> io::Result<MenuOutcome> {
+    let Some(input) = prompt_field("请输入来源 IP: ", |value| {
+        value
+            .parse::<IpAddr>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "请输入合法 IPv4 / IPv6 地址"))
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     let state = DynamicWhitelistState::load(&config.dynamic_whitelist.state_file);
-    match format_source_ip_match_lines(config, &state, &input) {
+    match format_source_ip_match_lines(config, &state, &input.to_string()) {
         Ok(lines) => {
             for line in lines {
                 println!("{line}");
@@ -3151,7 +3278,7 @@ fn query_source_ip_match_interactive(config: &TomlConfig) -> Result<(), io::Erro
             println!("查询失败: {e}");
         }
     }
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 pub(crate) fn format_source_ip_match_lines(
@@ -3609,7 +3736,7 @@ fn print_access_entries(config: &TomlConfig) {
         return;
     }
     for (index, entry) in config.access_control.entries.iter().enumerate() {
-        println!("{index}) {entry}");
+        println!("{}) {entry}", index + 1);
     }
 }
 
@@ -3618,12 +3745,23 @@ fn confirm(label: &str) -> Result<bool, io::Error> {
     Ok(matches!(value.as_str(), "y" | "Y"))
 }
 
-fn delete_access_entry_interactive(config: &mut TomlConfig) -> Result<(), io::Error> {
+fn delete_access_entry_interactive(config: &mut TomlConfig) -> io::Result<MenuOutcome> {
     print_access_entries(config);
-    let index = parse_index(&prompt("请输入要删除的 entry index: ")?)?;
+    let entries = &config.access_control.entries;
+    if entries.is_empty() {
+        return Ok(MenuOutcome::Done);
+    }
+    let Some(index) = prompt_index("请输入要删除的静态条目编号: ", entries.len())?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    if !confirm(&format!("确认删除静态条目 {}？[y/N]: ", entries[index]))? {
+        return Ok(MenuOutcome::Cancelled);
+    }
     delete_access_entry(config, index)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok(())
+    println!("已移除静态条目，选择 12 保存。");
+    Ok(MenuOutcome::Done)
 }
 
 pub(crate) fn validate_access_entry(entry: &str) -> Result<(), io::Error> {
@@ -3656,14 +3794,21 @@ pub(crate) enum SshSourceAddOutcome {
     RefusedBlacklist,
 }
 
-fn detect_ssh_source_interactive(config_path: &str) -> Result<(), io::Error> {
+fn detect_ssh_source_interactive(
+    config_path: &str,
+    draft: &mut TomlConfig,
+) -> io::Result<MenuOutcome> {
     let Some(detection) = detect_current_ssh_source() else {
         println!("未检测到 SSH 来源 IP。");
         println!("可能是本地控制台、非 SSH 会话、sudo 未保留环境变量，或通过跳板进入。");
         println!("你仍可以手动添加 IP/CIDR。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     };
     println!("当前 SSH 来源 IP：{}", detection.ip);
+    if draft.access_control.mode == AccessControlMode::Blacklist {
+        println!("当前草稿为 blacklist，不添加 SSH 来源 IP，避免误封自己。");
+        return Ok(MenuOutcome::Done);
+    }
     let mut config = load_toml_config(config_path)?;
     match config.access_control.mode {
         AccessControlMode::Blacklist => {
@@ -3671,7 +3816,7 @@ fn detect_ssh_source_interactive(config_path: &str) -> Result<(), io::Error> {
                 "当前 access_control.mode=blacklist，此入口不会添加 SSH 来源 IP，避免误封自己。"
             );
             println!("如需切换为 whitelist，请先调整模式。");
-            return Ok(());
+            return Ok(MenuOutcome::Done);
         }
         AccessControlMode::Off => {
             println!(
@@ -3684,31 +3829,31 @@ fn detect_ssh_source_interactive(config_path: &str) -> Result<(), io::Error> {
     }
 
     let Some(cidr) = choose_ssh_source_cidr_interactive(detection.ip)? else {
-        println!("已取消，不修改配置。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     };
     if !confirm(&format!("确认将 {cidr} 加入静态白名单 entries？[y/N]: "))? {
-        println!("已取消，不修改配置。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     }
     match add_ssh_source_entry_to_config(&mut config, &cidr)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
     {
         SshSourceAddOutcome::Added { cidr } => {
             save_toml_config(config_path, &config, "access_control.ssh_source.add")?;
+            add_access_entry(draft, cidr.clone());
             audit_ssh_source_add(&audit_config_from(config_path), &detection, &cidr);
             println!("已加入静态 entries：{cidr}");
             println!("不会自动启用 whitelist，请按需手动切换 access_control.mode。");
             print_config_saved_hint(config_path, "access_control.ssh_source.add");
         }
         SshSourceAddOutcome::AlreadyExists { cidr } => {
+            add_access_entry(draft, cidr.clone());
             println!("该 IP/CIDR 已存在，不重复添加：{cidr}");
         }
         SshSourceAddOutcome::RefusedBlacklist => {
             println!("当前 access_control.mode=blacklist，此入口不会添加 SSH 来源 IP。");
         }
     }
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn choose_ssh_source_cidr_interactive(ip: IpAddr) -> Result<Option<String>, io::Error> {
@@ -3720,19 +3865,17 @@ fn choose_ssh_source_cidr_interactive(ip: IpAddr) -> Result<Option<String>, io::
             println!("  1) /32 精确 IP ({exact})");
             println!("  2) /24 网段 ({broad})");
             println!("  0) 取消");
-            let choice = prompt("请选择 [1/2/0，默认 1]: ")?;
-            match choice.trim() {
-                "" | "1" => Ok(Some(exact)),
+            prompt_field("请选择 [1/2/0，默认 1]: ", |choice| match choice {
+                "" | "1" => Ok(exact.clone()),
                 "2" => {
                     println!("/24 会扩大来源范围，仅在移动网络或运营商出口频繁变化时使用。");
-                    Ok(Some(broad))
+                    Ok(broad.clone())
                 }
-                "0" => Ok(None),
-                other => {
-                    println!("未知选项: {other}");
-                    Ok(None)
-                }
-            }
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "请选择列表中的编号",
+                )),
+            })
         }
         IpAddr::V6(_) => {
             let exact = ssh_source_exact_cidr(ip);
@@ -3740,15 +3883,13 @@ fn choose_ssh_source_cidr_interactive(ip: IpAddr) -> Result<Option<String>, io::
             println!("  1) /128 精确地址 ({exact})");
             println!("  0) 取消");
             println!("IPv6 不提供 /64 自动扩展；如需更大范围请手动添加并自行评估风险。");
-            let choice = prompt("请选择 [1/0，默认 1]: ")?;
-            match choice.trim() {
-                "" | "1" => Ok(Some(exact)),
-                "0" => Ok(None),
-                other => {
-                    println!("未知选项: {other}");
-                    Ok(None)
-                }
-            }
+            prompt_field("请选择 [1/0，默认 1]: ", |choice| match choice {
+                "" | "1" => Ok(exact.clone()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "请选择列表中的编号",
+                )),
+            })
         }
     }
 }
@@ -3861,46 +4002,30 @@ fn dynamic_whitelist_menu(path: &str) -> Result<(), io::Error> {
 ===================================="#
         );
         let choice = prompt("请选择操作: ")?;
-        match choice.trim() {
+        let outcome = match choice.trim() {
             "1" => {
                 show_dynamic_whitelist_status(&config);
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
-            "2" => {
-                add_dynamic_whitelist_domain_interactive(path, &config)?;
-                wait_enter_to_return()?;
-            }
-            "3" => {
-                delete_dynamic_whitelist_domain_interactive(path, &config)?;
-                wait_enter_to_return()?;
-            }
-            "4" => {
-                toggle_dynamic_whitelist_domain_interactive(path, &config)?;
-                wait_enter_to_return()?;
-            }
-            "5" => {
-                set_dynamic_whitelist_interval_interactive(path, &config)?;
-                wait_enter_to_return()?;
-            }
-            "6" => {
-                refresh_dynamic_whitelist_interactive(&config)?;
-                wait_enter_to_return()?;
-            }
+            "2" => add_dynamic_whitelist_domain_interactive(path, &config)?,
+            "3" => delete_dynamic_whitelist_domain_interactive(path, &config)?,
+            "4" => toggle_dynamic_whitelist_domain_interactive(path, &config)?,
+            "5" => set_dynamic_whitelist_interval_interactive(path, &config)?,
+            "6" => refresh_dynamic_whitelist_interactive(&config)?,
             "7" => {
                 show_dynamic_whitelist_details(&config);
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
-            "8" => {
-                set_dynamic_whitelist_cidr_expand_interactive(path, &config)?;
-                wait_enter_to_return()?;
-            }
-            "0" => break,
-            value if is_menu_refresh_command(value) => break,
+            "8" => set_dynamic_whitelist_cidr_expand_interactive(path, &config)?,
+            value if is_cancel(value) || is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
+        };
+        if outcome == MenuOutcome::Done {
+            wait_enter_to_return()?;
         }
     }
     Ok(())
@@ -4063,22 +4188,45 @@ pub(crate) fn format_dynamic_whitelist_status_lines(
     lines
 }
 
+fn parse_source_ddns_name(value: &str) -> io::Result<String> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "名称不能为空，且只能包含 ASCII 字母、数字、下划线、短横线或点",
+        ));
+    }
+    Ok(value.to_string())
+}
+
 fn add_dynamic_whitelist_domain_interactive(
     path: &str,
     config: &TomlConfig,
-) -> Result<(), io::Error> {
-    let mut updated = config.clone();
-    let name = prompt("请输入来源 DDNS 名称 name: ")?;
-    let domain = prompt("请输入 DDNS 域名 domain: ")?;
-    let enabled = prompt_bool_default("是否启用该域名? [Y/n]: ", true)?;
+) -> io::Result<MenuOutcome> {
+    let Some(name) = prompt_field("请输入来源 DDNS 名称 name: ", parse_source_ddns_name)?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(domain) = prompt_field("请输入 DDNS 域名 domain: ", |value| {
+        nat_common::validate_dynamic_whitelist_domain(value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(value.to_string())
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let Some(enabled) = prompt_bool_default("是否启用该域名? [Y/n]: ", true)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     let entry = DynamicWhitelistDomainConfig {
-        name: name.trim().to_string(),
-        domain: domain.trim().to_string(),
+        name,
+        domain,
         enabled,
     };
-    entry
-        .validate()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut updated = config.clone();
     updated.dynamic_whitelist.domains.push(entry.clone());
     updated
         .dynamic_whitelist
@@ -4104,22 +4252,30 @@ fn add_dynamic_whitelist_domain_interactive(
         println!("提示：access_control 未启用 whitelist 模式，动态来源白名单不会参与来源放行。");
     }
     print_config_saved_hint(path, "dynamic_whitelist.domain.add");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn delete_dynamic_whitelist_domain_interactive(
     path: &str,
     config: &TomlConfig,
-) -> Result<(), io::Error> {
+) -> io::Result<MenuOutcome> {
+    let domains = &config.dynamic_whitelist.domains;
     print_dynamic_whitelist_domains(config);
-    let index = parse_index(&prompt("请输入要删除的 DDNS domain index: ")?)?;
-    let mut updated = config.clone();
-    if index >= updated.dynamic_whitelist.domains.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "dynamic whitelist domain index 超出范围",
-        ));
+    if domains.is_empty() {
+        return Ok(MenuOutcome::Done);
     }
+    let Some(index) = prompt_index("请输入要删除的 DDNS 域名编号: ", domains.len())?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    let domain = &domains[index];
+    if !confirm(&format!(
+        "确认删除 DDNS 来源 {}（{}）？[y/N]: ",
+        domain.name, domain.domain
+    ))? {
+        return Ok(MenuOutcome::Cancelled);
+    }
+    let mut updated = config.clone();
     let removed = updated.dynamic_whitelist.domains.remove(index);
     save_toml_config(path, &updated, "dynamic_whitelist.domain.delete")?;
     audit_cli(
@@ -4135,22 +4291,24 @@ fn delete_dynamic_whitelist_domain_interactive(
     prune_dynamic_whitelist_state_after_domain_delete(path, &updated);
     println!("DDNS 来源白名单域名已删除。");
     print_config_saved_hint(path, "dynamic_whitelist.domain.delete");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn toggle_dynamic_whitelist_domain_interactive(
     path: &str,
     config: &TomlConfig,
-) -> Result<(), io::Error> {
+) -> io::Result<MenuOutcome> {
+    let domains = &config.dynamic_whitelist.domains;
     print_dynamic_whitelist_domains(config);
-    let index = parse_index(&prompt("请输入要启用/禁用的 DDNS domain index: ")?)?;
-    let mut updated = config.clone();
-    let Some(entry) = updated.dynamic_whitelist.domains.get_mut(index) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "dynamic whitelist domain index 超出范围",
-        ));
+    if domains.is_empty() {
+        return Ok(MenuOutcome::Done);
+    }
+    let Some(index) = prompt_index("请输入要启用/禁用的 DDNS 域名编号: ", domains.len())?
+    else {
+        return Ok(MenuOutcome::Cancelled);
     };
+    let mut updated = config.clone();
+    let entry = &mut updated.dynamic_whitelist.domains[index];
     entry.enabled = !entry.enabled;
     let name = entry.name.clone();
     let domain = entry.domain.clone();
@@ -4169,30 +4327,36 @@ fn toggle_dynamic_whitelist_domain_interactive(
     );
     println!("DDNS 来源白名单域名状态已更新：enabled={enabled}");
     print_config_saved_hint(path, "dynamic_whitelist.domain.toggle");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn set_dynamic_whitelist_interval_interactive(
     path: &str,
     config: &TomlConfig,
-) -> Result<(), io::Error> {
+) -> io::Result<MenuOutcome> {
     println!(
         "当前动态来源白名单刷新间隔: {} 秒",
         config.dynamic_whitelist.refresh_interval_seconds
     );
-    let raw = prompt("请输入新的 refresh_interval_seconds（建议 >= 300）: ")?;
-    let interval = raw.parse::<u64>().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("刷新间隔必须是正整数秒: {e}"),
-        )
-    })?;
+    let Some(interval) = prompt_field(
+        "请输入新的 refresh_interval_seconds（建议 >= 300）: ",
+        |value| {
+            let interval = value.parse::<u64>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "刷新间隔必须是正整数秒")
+            })?;
+            let mut candidate = config.dynamic_whitelist.clone();
+            candidate.refresh_interval_seconds = interval;
+            candidate
+                .validate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            Ok(interval)
+        },
+    )?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     let mut updated = config.clone();
     updated.dynamic_whitelist.refresh_interval_seconds = interval;
-    updated
-        .dynamic_whitelist
-        .validate()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     save_toml_config(path, &updated, "dynamic_whitelist.interval.update")?;
     audit_cli(
         path,
@@ -4205,13 +4369,13 @@ fn set_dynamic_whitelist_interval_interactive(
     );
     println!("动态来源白名单刷新间隔已更新。");
     print_config_saved_hint(path, "dynamic_whitelist.interval.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn set_dynamic_whitelist_cidr_expand_interactive(
     path: &str,
     config: &TomlConfig,
-) -> Result<(), io::Error> {
+) -> io::Result<MenuOutcome> {
     let current = config.dynamic_whitelist.cidr_expand_ipv4;
     println!(
         "当前 IPv4 CIDR 扩展模式: {}",
@@ -4220,38 +4384,25 @@ fn set_dynamic_whitelist_cidr_expand_interactive(
     println!("可选模式：");
     println!("  1) /32 精确 IP，推荐，默认");
     println!("  2) /24 宽松网段，适合手机/家宽 IP 经常在同一 C 段变化，但会扩大白名单范围");
-    let raw = prompt("请选择新的扩展模式 [1/2]: ")?;
-    let target: u8 = match raw.trim() {
-        "1" => 32,
-        "2" => 24,
-        "" => {
-            println!(
-                "未输入，保持当前模式 {}。",
-                format_cidr_expand_label(current)
-            );
-            return Ok(());
-        }
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("无法识别的选项: {other}（只允许 1 或 2）"),
-            ));
-        }
+    let Some(target) = prompt_field("请选择新的扩展模式 [1/2]: ", |value| match value {
+        "1" => Ok(32),
+        "2" => Ok(24),
+        "" => Ok(current),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "请选择 1 或 2")),
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
     };
     if target == current {
         println!("当前已是 {}，无需修改。", format_cidr_expand_label(current));
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     if target == 24 {
         println!();
         println!("警告：/24 会把 1.2.3.4 扩展为 1.2.3.0/24，最多放宽到 256 个 IPv4 地址。");
         println!("这会降低来源白名单精度。只建议在你确认运营商出口经常在同一 /24 内变化时使用。");
         if !confirm("确认启用 /24 扩展？[y/N]: ")? {
-            println!(
-                "已取消，保持当前模式 {}。",
-                format_cidr_expand_label(current)
-            );
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
     }
     let mut updated = config.clone();
@@ -4278,23 +4429,22 @@ fn set_dynamic_whitelist_cidr_expand_interactive(
     );
     println!("该配置会影响来源白名单生成，nat.service 将在检测周期内通过 safe apply 应用。");
     print_config_saved_hint(path, "dynamic_whitelist.cidr_expand.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn refresh_dynamic_whitelist_interactive(config: &TomlConfig) -> Result<(), io::Error> {
+fn refresh_dynamic_whitelist_interactive(config: &TomlConfig) -> io::Result<MenuOutcome> {
     println!("手动刷新只会解析 DDNS 来源白名单并更新 state，不会直接执行 nft -f。");
     println!("nat.service 下个周期会通过安全 apply 流程应用规则变化。");
     if !config.dynamic_whitelist.enabled {
         println!("dynamic_whitelist.enabled=false，已跳过手动刷新。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     if config.dynamic_whitelist.domains.is_empty() {
         println!("dynamic_whitelist.domains 为空，没有需要解析的来源 DDNS。");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     if !confirm("确认立即解析 enabled DDNS domains? [y/N]: ")? {
-        println!("已取消");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     }
     let previous = DynamicWhitelistState::load(&config.dynamic_whitelist.state_file);
     let result = super::refresh_dynamic_whitelist(
@@ -4315,7 +4465,7 @@ fn refresh_dynamic_whitelist_interactive(config: &TomlConfig) -> Result<(), io::
     if config.access_control.mode != AccessControlMode::Whitelist {
         println!("提示：access_control 未启用 whitelist 模式，解析结果暂不会参与来源放行。");
     }
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn format_dynamic_whitelist_refresh_result_lines(events: &[DynamicWhitelistEvent]) -> Vec<String> {
@@ -4414,7 +4564,7 @@ pub(crate) fn format_dynamic_whitelist_detail_lines(
     }
     for (index, domain) in config.dynamic_whitelist.domains.iter().enumerate() {
         let state_entry = state.find_domain_state(&domain.name, &domain.domain);
-        lines.push(format!("{index}) name: {}", domain.name));
+        lines.push(format!("{}) name: {}", index + 1, domain.name));
         lines.push(format!("   domain: {}", domain.domain));
         lines.push(format!("   enabled: {}", domain.enabled));
         let raw_ips_display = state_entry
@@ -4486,25 +4636,22 @@ fn print_dynamic_whitelist_domains(config: &TomlConfig) {
     }
     for (index, domain) in config.dynamic_whitelist.domains.iter().enumerate() {
         println!(
-            "{index}) name={} domain={} enabled={}",
-            domain.name, domain.domain, domain.enabled
+            "{}) name={} domain={} enabled={}",
+            index + 1,
+            domain.name,
+            domain.domain,
+            domain.enabled
         );
     }
 }
 
-fn prompt_bool_default(label: &str, default: bool) -> Result<bool, io::Error> {
-    let raw = prompt(label)?;
-    if raw.trim().is_empty() {
-        return Ok(default);
-    }
-    match raw.as_str() {
+fn prompt_bool_default(label: &str, default: bool) -> io::Result<Option<bool>> {
+    prompt_field(label, |raw| match raw {
+        "" => Ok(default),
         "y" | "Y" | "yes" | "YES" => Ok(true),
         "n" | "N" | "no" | "NO" => Ok(false),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("无法识别的布尔输入: {other}"),
-        )),
-    }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "请输入 y 或 n")),
+    })
 }
 
 fn prune_dynamic_whitelist_state_after_domain_delete(path: &str, config: &TomlConfig) {
@@ -4593,40 +4740,33 @@ GeoIP / CN IP 限制
 ===================================="#
         );
         let choice = prompt("请选择操作: ")?;
-        match choice.trim() {
+        let outcome = match choice.trim() {
             "1" => {
                 show_geoip_status(config_path);
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
-            "2" => {
-                if let Err(e) = update_cn4_set_interactive(config_path) {
+            "2" => match update_cn4_set_interactive(config_path) {
+                Ok(outcome) => outcome,
+                Err(e) => {
                     println!("更新 CN IP set 失败: {e}");
+                    MenuOutcome::Done
                 }
-                wait_enter_to_return()?;
-            }
-            "3" => {
-                toggle_geoip_forward(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "4" => {
-                toggle_geoip_ssh(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "5" => {
-                set_geoip_ssh_port(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "6" => {
-                set_geoip_update_interval(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "0" | "q" | "quit" | "exit" => break,
+            },
+            "3" => toggle_geoip_forward(config_path)?,
+            "4" => toggle_geoip_ssh(config_path)?,
+            "5" => set_geoip_ssh_port(config_path)?,
+            "6" => set_geoip_update_interval(config_path)?,
+            "quit" | "exit" => break,
+            value if is_cancel(value) => break,
             value if is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
-                wait_enter_to_return()?;
+                continue;
             }
+        };
+        if outcome == MenuOutcome::Done {
+            wait_enter_to_return()?;
         }
     }
     Ok(())
@@ -4819,7 +4959,7 @@ fn format_system_time(time: std::time::SystemTime) -> String {
     dt.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-pub(crate) fn update_cn4_set_interactive(config_path: &str) -> Result<(), io::Error> {
+pub(crate) fn update_cn4_set_interactive(config_path: &str) -> io::Result<MenuOutcome> {
     let config = load_toml_config(config_path)?;
     let geoip_config = &config.geoip;
     println!(
@@ -4827,8 +4967,7 @@ pub(crate) fn update_cn4_set_interactive(config_path: &str) -> Result<(), io::Er
         geoip_config.cn4_url, geoip_config.cn4_file
     );
     if !confirm("继续下载? [y/N]: ")? {
-        println!("已取消");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     }
     let url = geoip_config.cn4_url.clone();
     let path = geoip_config.cn4_file.clone();
@@ -4839,7 +4978,7 @@ pub(crate) fn update_cn4_set_interactive(config_path: &str) -> Result<(), io::Er
     println!("更新时间：{}", Local::now().format("%Y-%m-%d %H:%M:%S"));
     // 下载 CN IP set 文件本身就属于 GeoIP 规则的数据源；nat.service 会读取新文件并重新生成 set
     print_config_saved_hint(config_path, "geoip.update_interval.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn download_via_curl(url: &str) -> Result<String, io::Error> {
@@ -4866,7 +5005,7 @@ fn download_via_curl(url: &str) -> Result<String, io::Error> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn toggle_geoip_forward(config_path: &str) -> Result<(), io::Error> {
+fn toggle_geoip_forward(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!(
         "当前转发端口 CN 限制：{}",
@@ -4878,8 +5017,7 @@ fn toggle_geoip_forward(config_path: &str) -> Result<(), io::Error> {
     );
     if config.geoip.forward.enabled {
         if !confirm("关闭转发端口 CN 限制? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.geoip.forward.enabled = false;
     } else {
@@ -4890,8 +5028,7 @@ fn toggle_geoip_forward(config_path: &str) -> Result<(), io::Error> {
             );
         }
         if !confirm("启用转发端口 CN 限制? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.geoip.enabled = true;
         config.geoip.forward.enabled = true;
@@ -4915,10 +5052,10 @@ fn toggle_geoip_forward(config_path: &str) -> Result<(), io::Error> {
         }
     );
     print_config_saved_hint(config_path, "geoip.forward.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn toggle_geoip_ssh(config_path: &str) -> Result<(), io::Error> {
+fn toggle_geoip_ssh(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!(
         "当前 SSH CN 限制：{}",
@@ -4930,8 +5067,7 @@ fn toggle_geoip_ssh(config_path: &str) -> Result<(), io::Error> {
     );
     if config.geoip.ssh.enabled {
         if !confirm("关闭 SSH CN 限制? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.geoip.ssh.enabled = false;
     } else {
@@ -4947,10 +5083,12 @@ fn toggle_geoip_ssh(config_path: &str) -> Result<(), io::Error> {
             config.geoip.ssh.port
         );
         println!("请确认当前来源 IP 属于允许范围！");
-        let confirm_text = prompt("如确认启用，请输入 CONFIRM: ")?;
+        let confirm_text = prompt("如确认启用，请输入 CONFIRM（0/q 取消）: ")?;
         if confirm_text != "CONFIRM" {
-            println!("确认文本不匹配，已取消启用。");
-            return Ok(());
+            if !is_cancel(&confirm_text) {
+                println!("确认文本不匹配，已取消启用。");
+            }
+            return Ok(MenuOutcome::Cancelled);
         }
         if !Path::new(&config.geoip.cn4_file).exists() {
             println!(
@@ -4981,43 +5119,45 @@ fn toggle_geoip_ssh(config_path: &str) -> Result<(), io::Error> {
         }
     );
     print_config_saved_hint(config_path, "geoip.ssh.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn set_geoip_ssh_port(config_path: &str) -> Result<(), io::Error> {
+fn set_geoip_ssh_port(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!("当前 SSH 端口：{}", config.geoip.ssh.port);
-    let value = prompt("请输入新的 SSH 端口 (1-65535): ")?;
-    let port = parse_port(&value)?;
+    let Some(port) = prompt_field("请输入新的 SSH 端口 (1-65535): ", parse_port)? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     config.geoip.ssh.port = port;
     save_toml_config(config_path, &config, "geoip.ssh.port.update")?;
     println!("SSH 端口已保存为 {port}");
     print_config_saved_hint(config_path, "geoip.ssh.port.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn set_geoip_update_interval(config_path: &str) -> Result<(), io::Error> {
+fn set_geoip_update_interval(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!(
         "当前 CN IP set 更新间隔：{} 小时",
         config.geoip.update_interval_hours
     );
-    let value = prompt("请输入新的更新间隔（小时，最小 1）: ")?;
-    let hours = value
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "更新间隔必须是正整数"))?;
-    if hours == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "更新间隔不能为 0",
-        ));
-    }
+    let Some(hours) = prompt_field(
+        "请输入新的更新间隔（小时，最小 1）: ",
+        |value| {
+            value
+                .parse::<std::num::NonZeroU64>()
+                .map(std::num::NonZeroU64::get)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "更新间隔必须是正整数"))
+        },
+    )?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     config.geoip.update_interval_hours = hours;
     save_toml_config(config_path, &config, "geoip.update_interval.update")?;
     println!("CN IP set 更新间隔已保存为 {hours} 小时");
     print_config_saved_hint(config_path, "geoip.update_interval.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn egress_control_menu(config_path: &str) -> Result<(), io::Error> {
@@ -5038,34 +5178,29 @@ fn egress_control_menu(config_path: &str) -> Result<(), io::Error> {
 它不是来源 IP 白名单。"#
         );
         let choice = prompt("请选择操作: ")?;
-        match choice.trim() {
+        let outcome = match choice.trim() {
             "1" => {
                 show_egress_status(config_path);
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
-            "2" => {
-                toggle_egress_control(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "3" => {
-                add_egress_target(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "4" => {
-                delete_egress_target(config_path)?;
-                wait_enter_to_return()?;
-            }
+            "2" => toggle_egress_control(config_path)?,
+            "3" => add_egress_target(config_path)?,
+            "4" => delete_egress_target(config_path)?,
             "5" => {
                 list_egress_targets(config_path)?;
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
-            "0" | "q" | "quit" | "exit" => break,
+            "quit" | "exit" => break,
+            value if is_cancel(value) => break,
             value if is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
-                wait_enter_to_return()?;
+                continue;
             }
+        };
+        if outcome == MenuOutcome::Done {
+            wait_enter_to_return()?;
         }
     }
     Ok(())
@@ -5106,13 +5241,12 @@ fn show_egress_status(config_path: &str) {
     }
 }
 
-fn toggle_egress_control(config_path: &str) -> Result<(), io::Error> {
+fn toggle_egress_control(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     let now = config.egress_control.enabled;
     if now {
         if !confirm("关闭出口目标限制? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.egress_control.enabled = false;
     } else {
@@ -5120,8 +5254,7 @@ fn toggle_egress_control(config_path: &str) -> Result<(), io::Error> {
             println!("WARN: allowed_target_cidrs 为空。启用后所有转发规则将被跳过。");
         }
         if !confirm("启用出口目标限制? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.egress_control.enabled = true;
     }
@@ -5144,23 +5277,18 @@ fn toggle_egress_control(config_path: &str) -> Result<(), io::Error> {
         }
     );
     print_config_saved_hint(config_path, "egress_control.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn add_egress_target(config_path: &str) -> Result<(), io::Error> {
+fn add_egress_target(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
-    let value = prompt("请输入 IP / CIDR: ")?;
-    let value = value.trim().to_string();
-    if value.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "目标不能为空"));
-    }
-    if value.parse::<std::net::IpAddr>().is_err() && value.parse::<ipnetwork::IpNetwork>().is_err()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "只接受合法 IP 或 CIDR",
-        ));
-    }
+    let Some(value) = prompt_field("请输入 IP / CIDR: ", |value| {
+        validate_access_entry(value)?;
+        Ok(value.to_owned())
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     if !config.egress_control.allowed_target_cidrs.contains(&value) {
         config
             .egress_control
@@ -5170,14 +5298,14 @@ fn add_egress_target(config_path: &str) -> Result<(), io::Error> {
     save_toml_config(config_path, &config, "egress.add")?;
     println!("已添加 {value}");
     print_config_saved_hint(config_path, "egress.add");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn delete_egress_target(config_path: &str) -> Result<(), io::Error> {
+fn delete_egress_target(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     if config.egress_control.allowed_target_cidrs.is_empty() {
         println!("当前没有允许目标");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     for (idx, cidr) in config
         .egress_control
@@ -5187,19 +5315,18 @@ fn delete_egress_target(config_path: &str) -> Result<(), io::Error> {
     {
         println!("{}) {cidr}", idx + 1);
     }
-    let value = prompt("请输入要删除的编号: ")?;
-    let num = value
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "编号必须是数字"))?;
-    if num == 0 || num > config.egress_control.allowed_target_cidrs.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "编号超出范围"));
+    let targets = &mut config.egress_control.allowed_target_cidrs;
+    let Some(index) = prompt_index("请输入要删除的编号: ", targets.len())? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    if !confirm(&format!("确认删除允许目标 {}？[y/N]: ", targets[index]))? {
+        return Ok(MenuOutcome::Cancelled);
     }
-    let removed = config.egress_control.allowed_target_cidrs.remove(num - 1);
+    let removed = targets.remove(index);
     save_toml_config(config_path, &config, "egress.delete")?;
     println!("已删除 {removed}");
     print_config_saved_hint(config_path, "egress.delete");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn list_egress_targets(config_path: &str) -> Result<(), io::Error> {
@@ -5243,20 +5370,23 @@ BBR / Telegram 状态
                 wait_enter_to_return()?;
             }
             "2" => {
-                enable_bbr_interactive(config_path)?;
-                wait_enter_to_return()?;
+                if enable_bbr_interactive(config_path)? {
+                    wait_enter_to_return()?;
+                }
             }
             "3" => {
-                disable_bbr_interactive(config_path)?;
-                wait_enter_to_return()?;
+                if disable_bbr_interactive(config_path)? {
+                    wait_enter_to_return()?;
+                }
             }
             "4" => {
                 show_telegram_status(config_path)?;
                 wait_enter_to_return()?;
             }
             "5" => {
-                configure_telegram(config_path)?;
-                wait_enter_to_return()?;
+                if configure_telegram(config_path)? {
+                    wait_enter_to_return()?;
+                }
             }
             "6" => {
                 test_telegram_notification(config_path)?;
@@ -5268,11 +5398,12 @@ BBR / Telegram 状态
                 }
             }
             "8" => {
-                set_telegram_interval(config_path)?;
-                wait_enter_to_return()?;
+                if set_telegram_interval(config_path)? {
+                    wait_enter_to_return()?;
+                }
             }
-            "0" | "q" | "quit" | "exit" => break,
-            value if is_menu_refresh_command(value) => break,
+            "quit" | "exit" => break,
+            value if is_cancel(value) || is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
@@ -5324,10 +5455,9 @@ fn run_sysctl_set(key: &str, value: &str) -> Result<(), io::Error> {
     }
 }
 
-fn enable_bbr_interactive(config_path: &str) -> Result<(), io::Error> {
+fn enable_bbr_interactive(config_path: &str) -> io::Result<bool> {
     if !confirm("开启 BBR？[y/N]: ")? {
-        println!("已取消。");
-        return Ok(());
+        return Ok(false);
     }
     let path = "/etc/sysctl.d/99-nat-bbr.conf";
     if Path::new(path).exists() {
@@ -5344,13 +5474,12 @@ fn enable_bbr_interactive(config_path: &str) -> Result<(), io::Error> {
     audit_cli(config_path, "bbr.enable", AuditResult::Ok, json!({}));
     println!("BBR 已开启。");
     show_bbr_status();
-    Ok(())
+    Ok(true)
 }
 
-fn disable_bbr_interactive(config_path: &str) -> Result<(), io::Error> {
+fn disable_bbr_interactive(config_path: &str) -> io::Result<bool> {
     if !confirm("关闭 BBR？[y/N]: ")? {
-        println!("已取消。");
-        return Ok(());
+        return Ok(false);
     }
     let path = "/etc/sysctl.d/99-nat-bbr.conf";
     if Path::new(path).exists() {
@@ -5373,7 +5502,7 @@ fn disable_bbr_interactive(config_path: &str) -> Result<(), io::Error> {
         read_proc_value("/proc/sys/net/ipv4/tcp_congestion_control")
     );
     audit_cli(config_path, "bbr.disable", AuditResult::Ok, json!({}));
-    Ok(())
+    Ok(true)
 }
 
 fn show_telegram_status(config_path: &str) -> Result<(), io::Error> {
@@ -5406,18 +5535,47 @@ fn show_telegram_status(config_path: &str) -> Result<(), io::Error> {
     Ok(())
 }
 
-fn configure_telegram(config_path: &str) -> Result<(), io::Error> {
+fn parse_telegram_enable(raw: &str) -> io::Result<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(true),
+        "" | "n" | "no" => Ok(false),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "请输入 y 或 n")),
+    }
+}
+
+fn configure_telegram(config_path: &str) -> io::Result<bool> {
     let mut config = load_toml_config(config_path)?;
-    let bot_token = prompt("请输入 Telegram bot_token: ")?;
-    let chat_id = prompt("请输入 Telegram chat_id: ")?;
-    if bot_token.trim().is_empty() || chat_id.trim().is_empty() {
-        println!("bot_token/chat_id 不能为空。");
-        return Ok(());
+    let required = |raw: &str| {
+        if raw.is_empty() {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bot_token/chat_id 不能为空",
+            ))
+        } else {
+            Ok(raw.to_string())
+        }
+    };
+    let Some(bot_token) = prompt_field("请输入 Telegram bot_token: ", required)? else {
+        return Ok(false);
+    };
+    let Some(chat_id) = prompt_field("请输入 Telegram chat_id: ", required)? else {
+        return Ok(false);
+    };
+    let Some(enable) = prompt_field(
+        "是否启用 Telegram 通知？[y/N]（选 N 保留当前状态）: ",
+        parse_telegram_enable,
+    )?
+    else {
+        return Ok(false);
+    };
+    if (!config.telegram.bot_token.is_empty() || !config.telegram.chat_id.is_empty())
+        && !confirm("确认覆盖现有 Telegram 配置？[y/N]: ")?
+    {
+        return Ok(false);
     }
     config.telegram.bot_token = bot_token;
     config.telegram.chat_id = chat_id;
-    let enable = prompt("是否启用 Telegram 通知？[y/N]: ")?;
-    if matches!(enable.as_str(), "y" | "Y" | "yes" | "YES") {
+    if enable {
         config.telegram.enabled = true;
     }
     save_toml_config(config_path, &config, "telegram.config.update")?;
@@ -5433,7 +5591,7 @@ fn configure_telegram(config_path: &str) -> Result<(), io::Error> {
     );
     println!("Telegram 配置已保存，状态页默认不会明文显示 bot_token。");
     print_config_saved_hint(config_path, "telegram.config.update");
-    Ok(())
+    Ok(true)
 }
 
 fn test_telegram_notification(config_path: &str) -> Result<(), io::Error> {
@@ -5546,16 +5704,10 @@ fn toggle_telegram(config_path: &str) -> Result<bool, io::Error> {
     println!("1) 启用 Telegram 通知");
     println!("2) 禁用 Telegram 通知");
     println!("0) 返回");
-    let choice = prompt("请选择操作: ")?;
-    match choice.trim() {
-        "1" => config.telegram.enabled = true,
-        "2" => config.telegram.enabled = false,
-        "0" => return Ok(false),
-        _ => {
-            println!("未知选项: {}", choice.trim());
-            return Ok(true);
-        }
-    }
+    let Some(index) = prompt_index("请选择操作: ", 2)? else {
+        return Ok(false);
+    };
+    config.telegram.enabled = index == 0;
     save_toml_config(config_path, &config, "telegram.toggle")?;
     println!(
         "Telegram 通知已{}。",
@@ -5569,32 +5721,32 @@ fn toggle_telegram(config_path: &str) -> Result<bool, io::Error> {
     Ok(true)
 }
 
-fn set_telegram_interval(config_path: &str) -> Result<(), io::Error> {
+fn set_telegram_interval(config_path: &str) -> io::Result<bool> {
     let mut config = load_toml_config(config_path)?;
     println!(
         "当前 Telegram 通知间隔: {} 分钟",
         config.telegram.notify_interval_minutes
     );
-    let value = prompt("请输入新的通知间隔，单位分钟，最小 1，默认建议 60: ")?;
-    let minutes = value
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "通知间隔必须是分钟数"))?;
-    if minutes == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "通知间隔最小为 1 分钟",
-        ));
-    }
+    let Some(minutes) = prompt_field(
+        "请输入新的通知间隔，单位分钟，最小 1，默认建议 60: ",
+        |raw| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "通知间隔必须是正整数"))
+        },
+    )?
+    else {
+        return Ok(false);
+    };
     config.telegram.notify_interval_minutes = minutes;
     save_toml_config(config_path, &config, "telegram.interval.update")?;
     println!("Telegram 通知间隔已保存为 {minutes} 分钟。");
     print_config_saved_hint(config_path, "telegram.interval.update");
-    Ok(())
+    Ok(true)
 }
 
 fn uninstall_menu(config_path: &str) -> Result<(), io::Error> {
-    audit_cli(config_path, "uninstall.start", AuditResult::Info, json!({}));
     println!(
         r#"====================================
 卸载 / 清理 nftables-nat-rust-enhanced
@@ -5602,50 +5754,53 @@ fn uninstall_menu(config_path: &str) -> Result<(), io::Error> {
 1) 仅卸载核心转发服务 nat
 2) 仅清理本项目 nft 表
 3) 完全删除本项目配置/统计/备份，危险
-0) 返回
+0) 返回，q 取消
 ===================================="#
     );
-    let choice = prompt("请选择操作: ")?;
-    let (target, data_mode) = match choice.trim() {
-        "1" => (UninstallTarget::Core, ask_uninstall_data_mode()?),
-        "2" => (UninstallTarget::NftTables, DataMode::Keep),
-        "3" => (UninstallTarget::Core, DataMode::Purge),
-        "0" => return Ok(()),
-        _ => {
-            println!("未知选项: {}", choice.trim());
-            wait_enter_to_return()?;
-            return Ok(());
+    let (target, data_mode) = loop {
+        let choice = prompt("请选择操作: ")?;
+        match choice.as_str() {
+            "1" => {
+                let Some(mode) = ask_uninstall_data_mode()? else {
+                    return Ok(());
+                };
+                break (UninstallTarget::Core, mode);
+            }
+            "2" => break (UninstallTarget::NftTables, DataMode::Keep),
+            "3" => break (UninstallTarget::Core, DataMode::Purge),
+            value if is_cancel(value) => return Ok(()),
+            _ => println!("未知选项，请重新选择。"),
         }
     };
     if data_mode == DataMode::Purge {
-        let confirm_text = prompt("危险操作：请输入 DELETE 确认完全删除: ")?;
+        let confirm_text = prompt("危险操作：请输入 DELETE 确认完全删除（0/q 取消）: ")?;
         if confirm_text != "DELETE" {
-            println!("确认文本不匹配，已取消卸载。");
-            wait_enter_to_return()?;
+            if !is_cancel(&confirm_text) {
+                println!("确认文本不匹配，已取消卸载。");
+                wait_enter_to_return()?;
+            }
             return Ok(());
         }
     }
-    let confirm = prompt("即将执行卸载/清理操作。确认继续? [y/N]: ")?;
-    if !matches!(confirm.as_str(), "y" | "Y") {
-        println!("已取消卸载。");
-        wait_enter_to_return()?;
+    if !confirm("即将执行卸载/清理操作。确认继续? [y/N]: ")? {
         return Ok(());
     }
+    audit_cli(config_path, "uninstall.start", AuditResult::Info, json!({}));
     let report = execute_uninstall(target, data_mode);
     print_uninstall_report(&report);
     wait_enter_to_return()?;
     Ok(())
 }
 
-fn ask_uninstall_data_mode() -> Result<DataMode, io::Error> {
+fn ask_uninstall_data_mode() -> io::Result<Option<DataMode>> {
     println!(
         r#"是否保留配置和数据？
 1) 保留配置、统计、备份，推荐
 2) 删除程序和服务，保留 /etc/nat.toml 和 backups
-3) 完全删除本项目配置、统计、备份，危险"#
+3) 完全删除本项目配置、统计、备份，危险
+0) 返回"#
     );
-    let choice = prompt("请选择 [1/2/3]: ")?;
-    match choice.trim() {
+    prompt_field("请选择 [0/1/2/3]: ", |value| match value {
         "" | "1" => Ok(DataMode::Keep),
         "2" => Ok(DataMode::KeepConfig),
         "3" => Ok(DataMode::Purge),
@@ -5653,7 +5808,7 @@ fn ask_uninstall_data_mode() -> Result<DataMode, io::Error> {
             io::ErrorKind::InvalidInput,
             "未知数据保留选项",
         )),
-    }
+    })
 }
 
 #[derive(Default)]
@@ -5866,48 +6021,37 @@ fn advanced_network_menu(config_path: &str) -> Result<(), io::Error> {
 ===================================="#
         );
         let choice = prompt("请选择操作: ")?;
-        match choice.trim() {
-            "1" => {
-                // status already printed above; let user confirm
-                wait_enter_to_return()?;
-            }
-            "2" => {
-                set_snat_mode_interactive(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "3" => {
-                set_snat_fixed_source_ip_interactive(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "4" => {
-                toggle_mss_clamp_interactive(config_path)?;
-                wait_enter_to_return()?;
-            }
-            "5" => {
-                set_mss_clamp_size_interactive(config_path)?;
-                wait_enter_to_return()?;
-            }
+        let outcome = match choice.trim() {
+            "1" => MenuOutcome::Done,
+            "2" => set_snat_mode_interactive(config_path)?,
+            "3" => set_snat_fixed_source_ip_interactive(config_path)?,
+            "4" => toggle_mss_clamp_interactive(config_path)?,
+            "5" => set_mss_clamp_size_interactive(config_path)?,
             "6" => {
-                // 自管 wait：函数内部完成 wait_enter_to_return；不再叠加。
                 time_status_interactive(config_path)?;
+                continue;
             }
             "7" => {
                 println!();
                 for line in render_global_diagnostics_lines(&config) {
                     println!("{line}");
                 }
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
             "8" => {
                 global_forwarding_menu(config_path)?;
+                continue;
             }
-            "0" => break,
+            value if is_cancel(value) => break,
             value if is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
-                wait_enter_to_return()?;
+                continue;
             }
+        };
+        if outcome == MenuOutcome::Done {
+            wait_enter_to_return()?;
         }
     }
     Ok(())
@@ -5935,29 +6079,23 @@ fn time_status_interactive(config_path: &str) -> Result<(), io::Error> {
 0) 返回"#
         );
         let choice = prompt("请选择: ")?;
-        match choice.trim() {
-            "" | "1" => {
-                // overview 已在上方打印；用户按 Enter 返回
-                wait_enter_to_return()?;
-            }
-            "2" => {
-                set_cli_display_timezone_interactive(config_path)?;
-                wait_enter_to_return()?;
-            }
+        let outcome = match choice.trim() {
+            "" | "1" => MenuOutcome::Done,
+            "2" => set_cli_display_timezone_interactive(config_path)?,
             "3" => {
                 show_set_system_timezone_command();
-                wait_enter_to_return()?;
+                MenuOutcome::Done
             }
-            "4" => {
-                try_enable_system_ntp_interactive()?;
-                wait_enter_to_return()?;
-            }
-            "0" => break,
+            "4" => try_enable_system_ntp_interactive()?,
+            value if is_cancel(value) => break,
             value if is_menu_refresh_command(value) => break,
             _ => {
                 println!("未知选项: {}", choice.trim());
-                wait_enter_to_return()?;
+                continue;
             }
+        };
+        if outcome == MenuOutcome::Done {
+            wait_enter_to_return()?;
         }
     }
     Ok(())
@@ -6039,7 +6177,7 @@ fn run_timedatectl_status() -> Option<String> {
 }
 
 /// `[ui] timezone` 子菜单：写入 `/etc/nat.toml`，非法 timezone 不保存。
-fn set_cli_display_timezone_interactive(config_path: &str) -> Result<(), io::Error> {
+fn set_cli_display_timezone_interactive(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!("当前 CLI 展示时区：{}", config.ui.timezone);
     println!("允许输入合法 IANA 时区名，例如：");
@@ -6047,19 +6185,26 @@ fn set_cli_display_timezone_interactive(config_path: &str) -> Result<(), io::Err
     println!("  UTC");
     println!("  America/Chicago");
     println!("更多时区可在系统执行 `timedatectl list-timezones` 查看。");
-    let raw = prompt("请输入新的 CLI 展示时区（输入 0 取消）: ")?;
-    if raw.trim() == "0" || raw.trim().is_empty() {
-        println!("已取消，不修改 [ui].timezone。");
-        return Ok(());
+    let Some(raw) = prompt_field(
+        "请输入新的 CLI 展示时区（留空取消）: ",
+        |value| {
+            if !value.is_empty() {
+                nat_common::validate_iana_timezone(value)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            }
+            Ok(value.to_owned())
+        },
+    )?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    if raw.is_empty() {
+        return Ok(MenuOutcome::Cancelled);
     }
-    if let Err(e) = nat_common::validate_iana_timezone(&raw) {
-        println!("无效时区，未保存：{e}");
-        return Ok(());
-    }
-    config.ui.timezone = raw.trim().to_string();
+    config.ui.timezone = raw;
     if let Err(e) = config.ui.validate() {
         println!("校验失败，未保存：{e}");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     save_toml_config(config_path, &config, "ui.timezone.update")?;
     audit_cli(
@@ -6071,7 +6216,7 @@ fn set_cli_display_timezone_interactive(config_path: &str) -> Result<(), io::Err
     println!("CLI 展示时区已保存为 {}。", config.ui.timezone);
     println!("此项只影响 CLI 显示，不改变系统时区。");
     print_config_saved_hint(config_path, "ui.timezone.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn show_set_system_timezone_command() {
@@ -6088,7 +6233,7 @@ fn show_set_system_timezone_command() {
     println!("- 本工具不会自动执行 timedatectl set-timezone。");
 }
 
-fn try_enable_system_ntp_interactive() -> Result<(), io::Error> {
+fn try_enable_system_ntp_interactive() -> io::Result<MenuOutcome> {
     println!("====================================");
     println!("尝试启用系统 NTP");
     println!("====================================");
@@ -6096,10 +6241,9 @@ fn try_enable_system_ntp_interactive() -> Result<(), io::Error> {
     println!("- 不会 apt-get install 任何东西");
     println!("- 不会自动修改系统时区");
     println!("- timedatectl 不存在时仅打印提示，不报错");
-    let confirm = prompt("启用系统 NTP？[y/N]: ")?;
+    let confirm = prompt("启用系统 NTP？[y/N]（0/q 取消）: ")?;
     if !matches!(confirm.as_str(), "y" | "Y" | "yes" | "YES") {
-        println!("已取消，不改动系统 NTP 设置。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     }
     match Command::new("timedatectl")
         .arg("set-ntp")
@@ -6124,7 +6268,7 @@ fn try_enable_system_ntp_interactive() -> Result<(), io::Error> {
             println!("调用 timedatectl set-ntp true 失败：{e}");
         }
     }
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 /// 从 `timedatectl status` 输出中按"前缀 key"匹配并取冒号后的值。
@@ -6184,22 +6328,19 @@ fn global_forwarding_menu(config_path: &str) -> Result<(), io::Error> {
 ===================================="#
         );
         let choice = prompt("请选择操作: ")?;
-        match choice.trim() {
-            "1" => {
-                update_global_forwarding_interactive(config_path, true)?;
-                wait_enter_to_return()?;
-            }
-            "2" => {
-                update_global_forwarding_interactive(config_path, false)?;
-                wait_enter_to_return()?;
-            }
-            "0" => break,
+        let outcome = match choice.trim() {
+            "1" => update_global_forwarding_interactive(config_path, true)?,
+            "2" => update_global_forwarding_interactive(config_path, false)?,
+            value if is_cancel(value) => break,
             value if is_menu_refresh_command(value) => break,
             "" => continue,
             _ => {
                 println!("未知选项: {}", choice.trim());
-                wait_enter_to_return()?;
+                continue;
             }
+        };
+        if outcome == MenuOutcome::Done {
+            wait_enter_to_return()?;
         }
     }
     Ok(())
@@ -6208,7 +6349,7 @@ fn global_forwarding_menu(config_path: &str) -> Result<(), io::Error> {
 fn update_global_forwarding_interactive(
     config_path: &str,
     new_enabled: bool,
-) -> Result<(), io::Error> {
+) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     let old_enabled = config.global.enabled;
     if old_enabled == new_enabled {
@@ -6216,20 +6357,18 @@ fn update_global_forwarding_interactive(
             "全局转发当前已是 {}。",
             enabled_label(config.global.enabled)
         );
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     if new_enabled {
         println!("将恢复根据当前配置生成并应用转发规则。");
         if !confirm("是否继续？[y/N]: ")? {
-            println!("已取消。");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
     } else {
         println!("你即将关闭本项目管理的所有转发规则。");
         println!("规则配置会保留，但入口端口将不再转发。");
         if !confirm("是否继续？[y/N]: ")? {
-            println!("已取消。");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
     }
     config.global.enabled = new_enabled;
@@ -6237,7 +6376,7 @@ fn update_global_forwarding_interactive(
     audit_global_enabled_update(&audit_config_from(config_path), old_enabled, new_enabled);
     println!("全局转发已更新为 {}。", enabled_label(new_enabled));
     print_config_saved_hint(config_path, "global.enabled.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 fn audit_global_enabled_update(audit_cfg: &AuditConfig, old_enabled: bool, new_enabled: bool) {
@@ -6252,7 +6391,7 @@ fn audit_global_enabled_update(audit_cfg: &AuditConfig, old_enabled: bool, new_e
     );
 }
 
-fn set_snat_mode_interactive(config_path: &str) -> Result<(), io::Error> {
+fn set_snat_mode_interactive(config_path: &str) -> io::Result<MenuOutcome> {
     println!(
         r#"请选择 SNAT 模式：
 1) masquerade，默认推荐
@@ -6260,27 +6399,24 @@ fn set_snat_mode_interactive(config_path: &str) -> Result<(), io::Error> {
 3) off，不生成 SNAT 规则（高级用户）
 0) 取消"#
     );
-    let choice = prompt("请选择 [0/1/2/3]: ")?;
-    let mode = match choice.trim() {
-        "1" => SnatMode::Masquerade,
-        "2" => SnatMode::Fixed,
-        "3" => SnatMode::Off,
-        "0" => {
-            println!("已取消");
-            return Ok(());
-        }
-        _ => {
-            println!("未知选项: {}", choice.trim());
-            return Ok(());
-        }
+    let Some(mode) = prompt_field("请选择 [0/1/2/3]: ", |value| match value {
+        "1" => Ok(SnatMode::Masquerade),
+        "2" => Ok(SnatMode::Fixed),
+        "3" => Ok(SnatMode::Off),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "请选择 1、2 或 3",
+        )),
+    })?
+    else {
+        return Ok(MenuOutcome::Cancelled);
     };
     if mode == SnatMode::Off {
         println!(
             "警告：SNAT=off 不会生成 masquerade / snat 规则，必须由用户自行保证回程路由，否则转发可能不通。普通 VPS 推荐 masquerade。"
         );
         if !confirm("仍要切换到 off？[y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
     }
     if mode == SnatMode::Fixed {
@@ -6289,8 +6425,13 @@ fn set_snat_mode_interactive(config_path: &str) -> Result<(), io::Error> {
     let mut config = load_toml_config(config_path)?;
     config.snat.mode = mode;
     if mode == SnatMode::Fixed && config.snat.fixed_source_ip.trim().is_empty() {
-        let entry = prompt("请输入 fixed_source_ip，例如 10.100.0.10: ")?;
-        validate_fixed_source_ip(&entry)?;
+        let Some(entry) = prompt_field("请输入 fixed_source_ip，例如 10.100.0.10: ", |ip| {
+            validate_fixed_source_ip(ip)?;
+            Ok(ip.to_owned())
+        })?
+        else {
+            return Ok(MenuOutcome::Cancelled);
+        };
         config.snat.fixed_source_ip = entry;
     }
     config
@@ -6309,10 +6450,10 @@ fn set_snat_mode_interactive(config_path: &str) -> Result<(), io::Error> {
     );
     println!("SNAT 模式已设为 {}。", config.snat.mode);
     print_config_saved_hint(config_path, "snat.mode.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn set_snat_fixed_source_ip_interactive(config_path: &str) -> Result<(), io::Error> {
+fn set_snat_fixed_source_ip_interactive(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!(
         "当前 fixed_source_ip：{}",
@@ -6322,18 +6463,24 @@ fn set_snat_fixed_source_ip_interactive(config_path: &str) -> Result<(), io::Err
             &config.snat.fixed_source_ip
         }
     );
-    let entry = prompt("请输入 fixed_source_ip，例如 10.100.0.10（留空清除）: ")?;
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        if config.snat.mode == SnatMode::Fixed {
-            println!("WARN: 当前 snat.mode=fixed，清空 fixed_source_ip 会导致配置校验失败，已取消");
-            return Ok(());
-        }
-        config.snat.fixed_source_ip = String::new();
-    } else {
-        validate_fixed_source_ip(trimmed)?;
-        config.snat.fixed_source_ip = trimmed.to_string();
+    let Some(entry) = prompt_field(
+        "请输入 fixed_source_ip，例如 10.100.0.10（留空清除）: ",
+        |ip| {
+            if !ip.is_empty() || config.snat.mode == SnatMode::Fixed {
+                validate_fixed_source_ip(ip)?;
+            }
+            Ok(ip.to_owned())
+        },
+    )?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    if entry.is_empty()
+        && (config.snat.fixed_source_ip.is_empty() || !confirm("确认清除固定 SNAT 源 IP？[y/N]: ")?)
+    {
+        return Ok(MenuOutcome::Cancelled);
     }
+    config.snat.fixed_source_ip = entry;
     save_toml_config(config_path, &config, "snat.fixed_source_ip.update")?;
     audit_cli(
         config_path,
@@ -6353,7 +6500,7 @@ fn set_snat_fixed_source_ip_interactive(config_path: &str) -> Result<(), io::Err
         }
     );
     print_config_saved_hint(config_path, "snat.fixed_source_ip.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 pub(crate) fn validate_fixed_source_ip(value: &str) -> Result<(), io::Error> {
@@ -6366,7 +6513,7 @@ pub(crate) fn validate_fixed_source_ip(value: &str) -> Result<(), io::Error> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-fn toggle_mss_clamp_interactive(config_path: &str) -> Result<(), io::Error> {
+fn toggle_mss_clamp_interactive(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!(
         "当前 MSS clamp：{}（size={}）",
@@ -6375,8 +6522,7 @@ fn toggle_mss_clamp_interactive(config_path: &str) -> Result<(), io::Error> {
     );
     if config.mss_clamp.enabled {
         if !confirm("关闭 MSS clamp? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.mss_clamp.enabled = false;
     } else {
@@ -6384,8 +6530,7 @@ fn toggle_mss_clamp_interactive(config_path: &str) -> Result<(), io::Error> {
             "提示：MSS clamp 适合多跳 / 隧道 / 私有网络链路 / MTU 异常场景；不懂 MTU/MSS 时不建议随意开启。"
         );
         if !confirm("启用 MSS clamp? [y/N]: ")? {
-            println!("已取消");
-            return Ok(());
+            return Ok(MenuOutcome::Cancelled);
         }
         config.mss_clamp.enabled = true;
     }
@@ -6408,16 +6553,19 @@ fn toggle_mss_clamp_interactive(config_path: &str) -> Result<(), io::Error> {
         }
     );
     print_config_saved_hint(config_path, "mss_clamp.toggle");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
-fn set_mss_clamp_size_interactive(config_path: &str) -> Result<(), io::Error> {
+fn set_mss_clamp_size_interactive(config_path: &str) -> io::Result<MenuOutcome> {
     let mut config = load_toml_config(config_path)?;
     println!("当前 MSS size：{}", config.mss_clamp.size);
-    let entry = prompt(&format!(
-        "请输入 MSS size，范围 {MSS_CLAMP_MIN}-{MSS_CLAMP_MAX}，推荐 1452: "
-    ))?;
-    let size = parse_mss_size(&entry)?;
+    let Some(size) = prompt_field(
+        &format!("请输入 MSS size，范围 {MSS_CLAMP_MIN}-{MSS_CLAMP_MAX}，推荐 1452: "),
+        parse_mss_size,
+    )?
+    else {
+        return Ok(MenuOutcome::Cancelled);
+    };
     config.mss_clamp.size = size;
     config
         .mss_clamp
@@ -6435,7 +6583,7 @@ fn set_mss_clamp_size_interactive(config_path: &str) -> Result<(), io::Error> {
     );
     println!("MSS size 已设为 {size}。");
     print_config_saved_hint(config_path, "mss_clamp.size.update");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 pub(crate) fn parse_mss_size(value: &str) -> Result<u16, io::Error> {
@@ -6619,18 +6767,21 @@ fn test_forward_interactive(path: &str) -> Result<(), io::Error> {
             .unwrap_or(false);
         println!(
             "{}) [{}] {}",
-            rule.index,
+            rule.index + 1,
             if enabled { "enabled" } else { "disabled" },
             rule.label
         );
     }
-    let index = parse_index(&prompt("请选择要测试的规则 index: ")?)?;
-    let Some(rule) = rules.iter().find(|rule| rule.index == index) else {
-        println!("规则 index 超出范围");
-        wait_enter_to_return()?;
-        return Ok(());
+    let rule = loop {
+        let Some(index) = prompt_index("请选择要测试的规则编号: ", config.rules.len())?
+        else {
+            return Ok(());
+        };
+        if let Some(rule) = rules.iter().find(|rule| rule.index == index) {
+            break rule;
+        }
+        println!("该编号不在可测试列表中，请重新输入。");
     };
-
     test_forward_rule(&config, rule)
 }
 
@@ -7674,11 +7825,10 @@ fn toggle_rule_interactive(path: &str) -> Result<(), io::Error> {
     }
     println!("0) 返回");
 
-    let index = parse_index(&prompt("请选择规则编号: ")?)?;
-    if index == 0 {
+    let Some(index) = prompt_index("请选择规则编号: ", config.rules.len())? else {
         return Ok(());
-    }
-    toggle_rule_at(path, config, index - 1)
+    };
+    toggle_rule_at(path, config, index)
 }
 
 fn toggle_rule_at(path: &str, config: TomlConfig, rule_index: usize) -> Result<(), io::Error> {
@@ -7696,16 +7846,10 @@ fn toggle_rule_at(path: &str, config: TomlConfig, rule_index: usize) -> Result<(
     println!("1) 启用此规则");
     println!("2) 禁用此规则");
     println!("0) 返回");
-    let action = prompt("请选择操作: ")?;
-    let enabled = match action.trim() {
-        "1" => true,
-        "2" => false,
-        "0" => return Ok(()),
-        _ => {
-            println!("未知选项: {}", action.trim());
-            return wait_enter_to_return();
-        }
+    let Some(action) = prompt_index("请选择操作: ", 2)? else {
+        return Ok(());
     };
+    let enabled = action == 0;
     batch::toggle(path, config, [rule_index].into(), enabled, false)
 }
 
@@ -7766,12 +7910,16 @@ fn print_snat_ip_hint() {
 fn prompt_new_rule_extras(
     ip_version: IpVersion,
     mut read: impl FnMut(&str) -> Result<String, io::Error>,
-) -> Result<RuleExtras, io::Error> {
+) -> io::Result<Option<RuleExtras>> {
     let snat_ip = if ip_version == IpVersion::V4 {
         print_snat_ip_hint();
         println!("不需要固定出口时直接按回车；规则备注在下一步填写。");
         loop {
-            let value = read("固定出口 IPv4 snat_ip [可选，留空默认]: ")?;
+            let Some(value) =
+                read_new_rule_line("固定出口 IPv4 snat_ip [可选，留空默认]: ", &mut read)?
+            else {
+                return Ok(None);
+            };
             match parse_optional_snat_ip(&value) {
                 Ok(snat_ip) => break snat_ip,
                 Err(e) => println!("输入无效：{e}。请重新输入 IPv4，或直接回车使用默认出口。"),
@@ -7781,8 +7929,13 @@ fn prompt_new_rule_extras(
         println!("仅 IPv4 规则支持固定出口，当前规则使用默认出口。");
         None
     };
-    let comment = parse_optional_comment(&read("规则备注 comment [可留空]: ")?);
-    Ok(RuleExtras { snat_ip, comment })
+    let Some(value) = read_new_rule_line("规则备注 comment [可留空]: ", read)? else {
+        return Ok(None);
+    };
+    Ok(Some(RuleExtras {
+        snat_ip,
+        comment: parse_optional_comment(&value),
+    }))
 }
 
 pub(crate) fn parse_optional_snat_ip(value: &str) -> Result<Option<String>, io::Error> {
@@ -7817,7 +7970,7 @@ fn parse_index(value: &str) -> Result<usize, io::Error> {
     value
         .trim()
         .parse::<usize>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "index 必须是数字"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "编号必须是数字"))
 }
 
 pub(crate) fn format_rule(rule: &NftCell) -> String {
@@ -8879,12 +9032,85 @@ domain = "a.example.com"
     }
 
     #[test]
+    fn new_rule_zero_cancels_without_consuming_more_input() {
+        for (version, answers) in [
+            (IpVersion::V4, vec!["0"]),
+            (IpVersion::V4, vec!["aly-sp", "0"]),
+            (IpVersion::V4, vec!["", "0"]),
+            (IpVersion::V6, vec!["0"]),
+            (IpVersion::All, vec!["0"]),
+        ] {
+            let mut values = answers.into_iter();
+            let extras =
+                prompt_new_rule_extras(version, |_| Ok(values.next().unwrap().into())).unwrap();
+            assert!(extras.is_none());
+            assert!(values.next().is_none());
+        }
+    }
+
+    #[test]
+    fn new_rule_only_standalone_cancel_keys_stop_input() {
+        for input in ["", "q1", "aly-sp-0", "10.0.0.10"] {
+            let value = read_new_rule_line("", |_| Ok(input.into())).unwrap();
+            assert_eq!(value.as_deref(), Some(input));
+        }
+        for input in ["0", "q", "Q"] {
+            assert!(
+                read_new_rule_line("", |_| Ok(input.into()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                prompt_result_to_rule_edit_input(Ok(input.into()))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn menu_input_eof_cancels_but_io_errors_propagate() {
+        let read_error =
+            |kind| prompt_checked("test", false, |_| Err(io::Error::from(kind)), parse_index);
+        assert_eq!(read_error(io::ErrorKind::UnexpectedEof).unwrap(), None);
+        assert_eq!(
+            read_error(io::ErrorKind::PermissionDenied)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn menu_input_retries_without_treating_zero_as_cancel_for_quota() {
+        for (allow_zero, input, expected) in [
+            (true, "0", Some(0)),
+            (false, "0", None),
+            (true, "q", None),
+            (false, "Q", None),
+            (false, "3", Some(3)),
+        ] {
+            let mut answers = ["bad", input].into_iter();
+            let value = prompt_checked(
+                "test",
+                allow_zero,
+                |_| Ok(answers.next().unwrap().into()),
+                parse_index,
+            )
+            .unwrap();
+            assert_eq!(value, expected);
+            assert!(answers.next().is_none());
+        }
+    }
+
+    #[test]
     fn new_rule_extras_skip_ipv4_snat_for_other_families() {
         for version in [IpVersion::V6, IpVersion::All] {
             let extras = prompt_new_rule_extras(version, |prompt| {
                 assert!(prompt.contains("comment"));
                 Ok("aly-sp".into())
             })
+            .unwrap()
             .unwrap();
             assert_eq!(extras.comment.as_deref(), Some("aly-sp"));
             assert_eq!(extras.snat_ip, None);
@@ -8897,6 +9123,7 @@ domain = "a.example.com"
             let mut values = ["aly-sp", "2001:db8::1", snat, "aly-sp"].into_iter();
             let extras =
                 prompt_new_rule_extras(IpVersion::V4, |_| Ok(values.next().unwrap().to_string()))
+                    .unwrap()
                     .unwrap();
             assert_eq!(
                 extras.snat_ip.as_deref(),
@@ -8962,6 +9189,46 @@ domain = "a.example.com"
     fn update_display_does_not_show_package_version_as_release() {
         assert_eq!(build_version_for_update_display("v0.2.2"), "v0.2.2");
         assert_eq!(build_version_for_update_display("2.0.0"), "unknown");
+    }
+
+    #[test]
+    fn access_draft_keeps_pending_entries_and_nested_dynamic_changes() {
+        let dir = safe_write_dir("access-draft");
+        let path = dir.join("nat.toml");
+        let mut draft = TomlConfig::from_toml_str("rules = []").unwrap();
+        let mut saved = draft.clone();
+        draft.access_control.mode = AccessControlMode::Whitelist;
+        add_access_entry(&mut draft, "192.0.2.5".into());
+        saved
+            .dynamic_whitelist
+            .domains
+            .push(DynamicWhitelistDomainConfig {
+                name: "alpha".into(),
+                domain: "alpha.example.com".into(),
+                enabled: true,
+            });
+        std::fs::write(&path, saved.to_toml_string().unwrap()).unwrap();
+
+        let active = reload_with_access_draft(path.to_str().unwrap(), &draft).unwrap();
+        assert_eq!(active.access_control.mode, AccessControlMode::Whitelist);
+        assert_eq!(active.access_control.entries, ["192.0.2.5"]);
+        assert_eq!(
+            active.dynamic_whitelist.domains,
+            saved.dynamic_whitelist.domains
+        );
+        let persisted = load_toml_config(path.to_str().unwrap()).unwrap();
+        assert!(persisted.access_control.entries.is_empty());
+        let details =
+            format_dynamic_whitelist_detail_lines(&active, &DynamicWhitelistState::default());
+        assert!(details.iter().any(|line| line == "1) name: alpha"));
+    }
+
+    #[test]
+    fn source_ddns_name_is_checked_before_domain_input() {
+        for bad in ["", "office west", "home/office"] {
+            assert!(parse_source_ddns_name(bad).is_err());
+        }
+        assert_eq!(parse_source_ddns_name("aly-sp_01").unwrap(), "aly-sp_01");
     }
 
     #[test]
@@ -10428,6 +10695,17 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
     }
 
     #[test]
+    fn telegram_enable_refuses_cancel_or_invalid_input_as_an_answer() {
+        for input in ["0", "q", "Q", "maybe"] {
+            assert!(parse_telegram_enable(input).is_err());
+        }
+        for input in ["", "n", "NO"] {
+            assert!(!parse_telegram_enable(input).unwrap());
+        }
+        assert!(parse_telegram_enable("Yes").unwrap());
+    }
+
+    #[test]
     fn telegram_cli_error_sanitizes_bot_token() {
         let url = "https://api.telegram.org/bot9876543210:LEAKME_CLI_STDERR/sendMessage";
         // 模拟 curl 把 URL 写到 stderr（极端情况）
@@ -10782,7 +11060,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
         let last_good = LastGoodState::default();
         let resolutions = vec![Some("93.184.216.34".to_string())];
         let lines = render_rules_default_lines(&cfg, &resolutions, &stats, &last_good).join("\n");
-        assert!(lines.contains("0) [启用]"), "缺少 index/状态 前缀: {lines}");
+        assert!(lines.contains("1) [启用]"), "缺少编号/状态前缀: {lines}");
         assert!(lines.contains("type=single"), "缺少 type=single: {lines}");
         assert!(lines.contains("sport=30080"), "缺少 sport: {lines}");
         assert!(
@@ -11094,7 +11372,7 @@ time_format = "%Y-%m-%d %H:%M:%S %Z"
         let last_good = LastGoodState::default();
         let resolutions = vec![Some("93.184.216.34".to_string())];
         let lines = render_rules_default_lines(&cfg, &resolutions, &stats, &last_good).join("\n");
-        assert!(lines.contains("0) [启用] type=single"));
+        assert!(lines.contains("1) [启用] type=single"));
         assert!(lines.contains("组合策略：global=enabled, access_control="));
         assert!(lines.contains("last-good：") && lines.contains("缓存 0 条"));
     }

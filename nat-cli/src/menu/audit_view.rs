@@ -41,7 +41,7 @@ pub(crate) fn view_audit_log_interactive(config_path: &str) -> Result<(), io::Er
                 show_audit_log_raw(&audit_cfg);
                 wait_enter_to_return()?;
             }
-            "0" => break,
+            "0" | "q" | "Q" => break,
             value if is_menu_refresh_command(value) => break,
             _ => {
                 println!("未知选项: {}", choice.trim());

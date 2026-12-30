@@ -24,8 +24,8 @@ fn matching_rule_indices(rules: &[NftCell], keyword: &str) -> Vec<usize> {
 
 pub(super) fn search_rules_interactive(path: &str) -> Result<(), io::Error> {
     let config = load_toml_config(path)?;
-    let keyword = prompt("搜索转发规则（端口、域名、IP 或备注，回车返回）: ")?;
-    if keyword.is_empty() {
+    let keyword = prompt("搜索转发规则（端口、域名、IP 或备注，0/q 或回车返回）: ")?;
+    if keyword.is_empty() || is_cancel(&keyword) {
         return Ok(());
     }
     let matches = matching_rule_indices(&config.rules, &keyword);
@@ -43,17 +43,17 @@ pub(super) fn search_rules_interactive(path: &str) -> Result<(), io::Error> {
             format_rule(rule)
         );
     }
-    let number = parse_index(&prompt("请选择搜索结果中的规则编号（0 返回）: ")?)?;
-    if number == 0 {
-        return Ok(());
-    }
-    let index = number - 1;
-    if !matches.contains(&index) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "该编号不在搜索结果中",
-        ));
-    }
+    let index = loop {
+        let Some(index) = prompt_index("请选择搜索结果中的规则编号: ", config.rules.len())?
+        else {
+            return Ok(());
+        };
+        if matches.contains(&index) {
+            break index;
+        }
+        println!("该编号不在搜索结果中，请重新输入。");
+    };
+    let number = index + 1;
     let rule = &config.rules[index];
     println!(
         "已选择 {number}) [{}] {}",
@@ -61,19 +61,25 @@ pub(super) fn search_rules_interactive(path: &str) -> Result<(), io::Error> {
         format_rule(rule)
     );
     println!("1) 编辑  2) 复制  3) 启用/禁用  4) 测试连通性  5) 删除  0) 返回");
-    match prompt("请选择操作: ")?.as_str() {
-        "1" => edit_rule_at(path, config, index)?,
-        "2" => copy_rule_at(path, config, index)?,
-        "3" => return toggle_rule_at(path, config, index),
-        "4" => {
+    let Some(action) = prompt_index("请选择操作: ", 5)? else {
+        return Ok(());
+    };
+    let outcome = match action + 1 {
+        1 => edit_rule_at(path, config, index)?,
+        2 => copy_rule_at(path, config, index)?,
+        3 => return toggle_rule_at(path, config, index),
+        4 => {
             if let Some(testable) = forward_test::rule_to_testable_rule(index, rule) {
                 return test_forward_rule(&config, &testable);
             }
             println!("该规则不支持连通性测试。");
+            MenuOutcome::Done
         }
-        "5" => delete_rule_at(path, config, index)?,
-        "0" | "" => return Ok(()),
-        _ => println!("未知选项。"),
+        5 => delete_rule_at(path, config, index)?,
+        _ => unreachable!(),
+    };
+    if outcome == MenuOutcome::Cancelled {
+        return Ok(());
     }
     wait_enter_to_return()
 }
@@ -93,11 +99,10 @@ fn build_rule_copy(
     Ok(copy)
 }
 
-fn copy_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<(), io::Error> {
+fn copy_rule_at(path: &str, mut config: TomlConfig, index: usize) -> io::Result<MenuOutcome> {
     println!("复制规则，回车保留原值。启用副本时，入口端口和协议不能与已启用的规则冲突。");
     let Some(patch) = prompt_rule_edit_patch(&config.rules[index])? else {
-        println!("已取消复制。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     };
     let copy = build_rule_copy(&config, index, &patch)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -113,8 +118,7 @@ fn copy_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<(), 
         warning,
     } = confirm_port_conflict_override_interactive(ports.start, ports.end)?
     else {
-        println!("已取消复制。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     };
     if let Some(warning) = warning {
         println!("warning: {warning}");
@@ -132,8 +136,7 @@ fn copy_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<(), 
         );
     }
     if !confirm("确认新增副本？[y/N] ")? {
-        println!("已取消复制。");
-        return Ok(());
+        return Ok(MenuOutcome::Cancelled);
     }
     let new_index = config.rules.len();
     config.rules.push(copy);
@@ -153,7 +156,7 @@ fn copy_rule_at(path: &str, mut config: TomlConfig, index: usize) -> Result<(), 
     );
     println!("已复制为规则 {}。", new_index + 1);
     print_config_saved_hint(path, "rule.copy");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }
 
 #[cfg(test)]

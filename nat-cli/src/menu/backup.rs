@@ -19,7 +19,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{
-    CONFIG_BACKUP_DIR, audit_cli, audit_config_from, parse_index, print_config_saved_hint, prompt,
+    CONFIG_BACKUP_DIR, MenuOutcome, audit_cli, audit_config_from, confirm, print_config_saved_hint,
+    prompt_index,
 };
 
 pub(crate) fn save_toml_config(
@@ -196,26 +197,21 @@ pub(crate) fn list_config_backups() -> Result<Vec<PathBuf>, io::Error> {
     Ok(backups)
 }
 
-pub(crate) fn restore_config_interactive(path: &str) -> Result<(), io::Error> {
+pub(crate) fn restore_config_interactive(path: &str) -> io::Result<MenuOutcome> {
     let backups = list_config_backups()?;
     if backups.is_empty() {
         println!("没有找到配置备份");
-        return Ok(());
+        return Ok(MenuOutcome::Done);
     }
     for (index, backup) in backups.iter().enumerate() {
-        println!("{index}) {}", backup.display());
+        println!("{}) {}", index + 1, backup.display());
     }
-    let index = parse_index(&prompt("请选择要恢复的备份 index: ")?)?;
-    if index >= backups.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "备份 index 超出范围",
-        ));
-    }
-    let confirm = prompt("恢复前会备份当前配置。确认恢复? [y/N]: ")?;
-    if !matches!(confirm.as_str(), "y" | "Y") {
-        println!("已取消恢复");
-        return Ok(());
+    let Some(index) = prompt_index("请选择要恢复的备份编号: ", backups.len())? else {
+        return Ok(MenuOutcome::Cancelled);
+    };
+    println!("将恢复整份配置：{}", backups[index].display());
+    if !confirm("恢复前会备份当前配置。确认恢复? [y/N]: ")? {
+        return Ok(MenuOutcome::Cancelled);
     }
     let restored_content = fs::read_to_string(&backups[index])?;
     save_toml_config_from_string(path, &restored_content, "backup.restore")?;
@@ -227,5 +223,5 @@ pub(crate) fn restore_config_interactive(path: &str) -> Result<(), io::Error> {
     );
     println!("已恢复配置: {}", backups[index].display());
     print_config_saved_hint(path, "backup.restore");
-    Ok(())
+    Ok(MenuOutcome::Done)
 }

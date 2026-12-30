@@ -35,21 +35,26 @@ pub(super) fn interactive(path: &str) -> io::Result<()> {
         return wait_enter_to_return();
     }
     let selected = loop {
-        let input = prompt("规则编号（例如 1,3-5，0 返回）: ")?;
-        if input.is_empty() || input == "0" {
+        let input = prompt("规则编号（例如 1,3-5，0 返回，q 取消）: ")?;
+        if input.is_empty() || is_cancel(&input) {
             return Ok(());
         }
         match parse_selection(&input, config.rules.len()) {
-            Ok(indices) => break indices,
+            Ok(indices)
+                if indices
+                    .iter()
+                    .all(|&i| editable_sport(&config.rules[i]).is_some()) =>
+            {
+                break indices;
+            }
+            Ok(_) => println!("所选编号包含不可启停的规则，请重新输入。"),
             Err(e) => println!("{e}"),
         }
     };
-    let enabled = match prompt("1) 批量启用  2) 批量禁用  0) 返回: ")?.as_str() {
-        "1" => true,
-        "2" => false,
-        "0" | "" => return Ok(()),
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效操作")),
+    let Some(action) = prompt_index("1) 批量启用  2) 批量禁用: ", 2)? else {
+        return Ok(());
     };
+    let enabled = action == 0;
     toggle(path, config, selected, enabled, true)
 }
 
@@ -103,8 +108,7 @@ pub(super) fn toggle(
             println!("{}) {}", i + 1, format_rule(&config.rules[i]));
         }
         if !confirm("确认批量修改？[y/N] ")? {
-            println!("已取消批量修改。");
-            return wait_enter_to_return();
+            return Ok(());
         }
     }
     let reason = if batch {

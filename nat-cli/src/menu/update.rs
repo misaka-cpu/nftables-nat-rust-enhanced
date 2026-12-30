@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
-use super::{NAT_BIN_PATH, audit_cli, prompt, wait_enter_to_return};
+use super::{NAT_BIN_PATH, audit_cli, prompt, prompt_field, wait_enter_to_return};
 
 pub(crate) fn update_menu(config_path: &str) -> Result<(), io::Error> {
     println!(
@@ -29,27 +29,28 @@ pub(crate) fn update_menu(config_path: &str) -> Result<(), io::Error> {
 2) 指定版本更新核心 nat
 0) 返回"#
     );
-    let choice = prompt("请选择 [0/1/2]: ")?;
-    if choice.trim() == "0" {
+    let Some(specify_version) = prompt_field("请选择 [0/1/2]: ", |value| match value {
+        "1" => Ok(false),
+        "2" => Ok(true),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "未知更新目标")),
+    })?
+    else {
         return Ok(());
-    }
-    let specify_version = match choice.trim() {
-        "1" => false,
-        "2" => true,
-        _ => {
-            println!("未知更新目标。");
-            wait_enter_to_return()?;
-            return Ok(());
-        }
     };
-
     let version = if specify_version {
-        let tag = prompt("请输入版本 tag，例如 v0.1.2: ")?;
-        if !valid_update_version(&tag) {
-            println!("无效版本，只允许 latest 或 v 开头的 tag，例如 v0.1.2");
-            wait_enter_to_return()?;
+        let Some(tag) = prompt_field("请输入版本 tag，例如 v0.1.2: ", |tag| {
+            if valid_update_version(tag) {
+                Ok(tag.to_owned())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "无效版本，只允许 latest 或 v 开头的 tag，例如 v0.1.2",
+                ))
+            }
+        })?
+        else {
             return Ok(());
-        }
+        };
         tag
     } else {
         "latest".to_string()
@@ -68,10 +69,8 @@ pub(crate) fn update_menu(config_path: &str) -> Result<(), io::Error> {
     println!("  备份：/etc/nftables-nat/backups/update-YYYYmmdd-HHMMSS/");
     println!("  保留：/etc/nat.toml、/etc/nat.conf、stats、backups");
     println!("  重启：nat.service");
-    let confirm = prompt("继续更新？[y/N]: ")?;
+    let confirm = prompt("继续更新？[y/N]（0/q 取消）: ")?;
     if !matches!(confirm.as_str(), "y" | "Y" | "yes" | "YES") {
-        println!("已取消更新");
-        wait_enter_to_return()?;
         return Ok(());
     }
 

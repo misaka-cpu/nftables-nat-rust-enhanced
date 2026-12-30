@@ -2,9 +2,9 @@
 
 CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口转发、DDNS 目标、来源白名单、SNAT、Stats/quota 和安全回滚。
 
-当前稳定版为 **v0.9.0**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
+当前稳定版为 **v0.9.1**。本项目在 [arloor/nftables-nat-rust](https://github.com/arloor/nftables-nat-rust) 基础上增强。
 
-[v0.9.0 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.0) · 新增规则搜索、复制、批量启停、目标 DDNS 状态、文件白名单和规则预览。
+[v0.9.1 更新说明](https://github.com/misaka-cpu/nftables-nat-rust-enhanced/releases/tag/v0.9.1) · 统一菜单返回和编号，修复误选第一条记录和白名单草稿丢失问题。
 
 - release 预编译安装，普通 VPS 不用编译 Rust
 - 只管理本项目的 `self-nat` / `self-filter` 表，不 `flush ruleset`
@@ -14,14 +14,14 @@ CLI-first 的 nftables NAT 转发管理工具，适合个人 VPS 做固定端口
 ## 快速安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.0 --enter-menu
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.1 --enter-menu
 ```
 
 安装后会部署 `/usr/local/bin/nat` 与 `nat.service`，保留或创建 `/etc/nat.toml` 并启动服务。常用命令：
 
 ```bash
 nat --menu                              # 进入管理菜单
-nat --version                           # 例如 nat v0.9.0
+nat --version                           # 例如 nat v0.9.1
 systemctl status nat --no-pager -l
 ```
 
@@ -72,6 +72,7 @@ systemctl status nat --no-pager -l
 `nat --menu` 常用入口：
 
 - **添加 / 编辑规则**：增改入口端口、目标、协议、启用状态、备注；添加时尽力用 `ss` 检测入口端口占用。
+  菜单 2、3 任意一步单独输入 `0` 或 `q` 即可放弃添加并回到主菜单。备注 `aly-sp-0` 等仍正常保存。
   添加 IPv4 规则时，在“固定出口 IPv4”处直接回车即可沿用全局 SNAT，下一项再填规则备注。IPv6 或双栈规则自动跳过固定出口。单端口或端口段的端口、目标地址、协议、IP 版本和固定出口填错时，只重问出错的项目。
 - **测试转发规则连通性**：查看规则是否已应用到 nft、目标 TCP/UDP 连通性，以及 SNAT 出口诊断。
 - **查看 Stats 流量统计**：每日 / 每月 / 每规则流量，可设规则配额。
@@ -80,7 +81,14 @@ systemctl status nat --no-pager -l
 
 完整菜单见 [常用菜单说明](#常用菜单说明)。CLI 改配置时只写 `/etc/nat.toml`，由 `nat.service` 每 `ddns.refresh_interval_seconds`（默认 300 秒）检测并安全应用；刚改完想立即生效用 `systemctl restart nat`。
 
-## 管理多条转发规则（v0.9.0）
+## 菜单返回与编号
+
+- 主菜单输入 `0` 退出程序。子菜单输入 `0` 返回，输入 `q` 取消当前操作。配额大小允许填 `0`，确认后表示不限流量，在这一项用 `q` 取消。
+- 规则、备份、静态 IP 和 DDNS 来源的第一条编号都是 `1`。删除和恢复前请核对确认提示。升级前习惯的编号 `0` 现在只用于返回。
+- 在菜单 12 编辑的静态来源必须选 12 保存。临时进入 DDNS 或 SSH 来源页面再返回会保留这些修改。退出整个白名单菜单会放弃未保存的修改。
+- 重置今日或本月统计、将配额设为零和覆盖现有 Telegram 凭据均需确认。
+
+## 管理多条转发规则
 
 - 菜单 22 支持按端口、域名、IP 或备注搜索，结果包括已禁用的转发规则。可选编辑、复制、启停、测试连通性或删除。
 - 菜单 23 支持多选和范围，自动去重并跳过已是目标状态的规则。确认后一次备份、一次保存。单条和批量启用都会检查与其他已启用规则的冲突。
@@ -233,15 +241,15 @@ file_sources = ["/var/lib/nft-auth-whitelist/allow.txt"]
 不自动进菜单 / 更新到指定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.0
-curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.0
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --core-only --use-release --version v0.9.1
+curl -fsSL https://raw.githubusercontent.com/misaka-cpu/nftables-nat-rust-enhanced/main/install.sh | bash -s -- --update --core-only --use-release --version v0.9.1
 ```
 
 国内机器无法访问 GitHub 时，可先把 `install.sh` 和安装文件通过可信渠道上传，再选下面一种方式。本项目不内置第三方公共 GitHub proxy，也不关闭 TLS 校验。mirror / local 都是供应链敏感路径，安装前建议 `sha256sum` 校验来源。
 
 ```bash
 # 自建 mirror（按 MIRROR_BASE/VERSION/ASSET 存放 release asset）
-bash install.sh --core-only --use-release --version v0.9.0 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
+bash install.sh --core-only --use-release --version v0.9.1 --mirror-base https://mirror.example.com/nftables-nat-rust-enhanced
 
 # 离线上传 binary
 bash install.sh --core-only --local-binary /root/nat
@@ -262,7 +270,8 @@ tmp="$(mktemp -d)" && cd "$tmp" && curl -fsSL https://github.com/misaka-cpu/nfta
 
 ## 版本摘要
 
-- **v0.9.0（当前稳定版）** 支持搜索和复制、批量启停、DDNS 解析状态、文件白名单和预览检查。添加规则可逐项重输，删除前自动备份。
+- **v0.9.1（当前稳定版）** 统一菜单返回、重试、列表编号和危险操作确认，保留白名单草稿。
+- **v0.9.0** 支持搜索和复制、批量启停、DDNS 解析状态、文件白名单和预览检查。添加规则可逐项重输，删除前自动备份。
 - **v0.8.10** 增强转发连通性测试和本机 SNAT 出口诊断。
 - **v0.8.9**：新增 per-rule `snat_ip` override，用于双出口转发。
 - 更早版本（v0.8.8 编辑规则、v0.8.6 全局开关、v0.8.0 dynamic_whitelist 等）见 [CHANGELOG.md](CHANGELOG.md)。
